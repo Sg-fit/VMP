@@ -70,7 +70,7 @@ def run_job(job_dir):
             import discover
             data, _ = discover.run_tags(files, d / "output", song_text=st.get("songs"), playlist_url=st.get("playlist"),
                                         progress=lambda msg: write_status(d, message=msg), cache_dir=cache,
-                                        description=st.get("description"))
+                                        description=st.get("description"), taste=st.get("taste"))
             write_status(d, state="done", ai_pending=False, message="Done", list_name=data.get("list_name"),
                          songs_count=len(data.get("songs") or []))
             return

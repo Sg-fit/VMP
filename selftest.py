@@ -2759,6 +2759,14 @@ def tag_checks(tmp, online=False):
             check("tags", "the model also answers second by second (vocals and instruments), one answer a second",
                   abs(n_ - (secs_ - 2.05) / tagger.PATCH_SEC) <= 2 and bool(tl.get("instruments")),
                   f"{n_} answers for {secs_:.0f} s")
+            import embeddings as emb_
+            pbe = pb.get("patch_embeddings")
+            check("embed", "the real model's sound vectors are kept: one 1280-number vector a second, in step with its "
+                  "per-second answers, and a track vector of length 1 named after the model",
+                  pbe is not None and pbe.shape == (n_, tagger.EMBED_DIM) and pb.get("embed_model") == tagger.EMBEDDING[0]
+                  and abs(float(np.linalg.norm(pb["embedding"])) - 1) < 1e-3,
+                  f"{None if pbe is None else pbe.shape} vs {n_} answers")
+            print(f"    sound: blues vs electronic cosine {emb_.cosine(pb['embedding'], pe['embedding']):.2f}")
         except Exception as e:
             check("tags", "the style model runs and names styles", False, str(e)[:300])
     elif Path("/.dockerenv").exists():
@@ -2784,6 +2792,193 @@ def tag_checks(tmp, online=False):
 
 
 # ---------------------------------------------------------------- main
+
+
+def embedding_checks(tmp):
+    """Sound vectors (embeddings.py, and tagger.py keeping the model's embeddings): known answers for every measure,
+    and the cases where a measure must not claim anything (no groups in random vectors, too few tracks)."""
+    import embeddings as E
+    import musicanalyze as ma
+    import soundfile as sf_
+    import tagger
+    print("\n== Sound vectors (embeddings) ==")
+    rng = np.random.default_rng(7)
+    v = E.l2norm(rng.standard_normal(E.DIM))
+    back = E.decode(E.encode(v))
+    check("embed", "a vector is stored as short text (float16, base64) and read back within 0.001",
+          back.shape == (E.DIM,) and float(np.max(np.abs(back - v))) < 1e-3 and len(E.encode(v)) < 3500,
+          f"{len(E.encode(v))} characters")
+    x, y = np.eye(E.DIM)[0], np.eye(E.DIM)[1]
+    check("embed", "cosine: same direction 1, unrelated 0, opposite -1; a zero vector is unrelated to anything",
+          abs(E.cosine(v, 3 * v) - 1) < 1e-6 and abs(E.cosine(x, y)) < 1e-9 and abs(E.cosine(v, -v) + 1) < 1e-6
+          and E.cosine(np.zeros(E.DIM), v) == 0.0)
+    check("embed", "spread: identical vectors 0; two at right angles 1 - cos 45 degrees (0.293); one vector says nothing",
+          abs(E.spread([v, v, v])) < 1e-6 and abs(E.spread([x, y]) - (1 - np.cos(np.pi / 4))) < 1e-6
+          and E.spread([v]) is None)
+
+    # sections: patches 0-4 sound like a, 5-9 like b; each section's vector is its own sound
+    a_, b_ = E.l2norm(rng.standard_normal(E.DIM)), E.l2norm(rng.standard_normal(E.DIM))
+    pe = np.array([a_] * 5 + [b_] * 5)
+    secs = E.section_vectors(pe, 1.0, [{"start": 0, "end": 5.5}, {"start": 5.5, "end": 11}, {"start": 8.0, "end": 8.4}])
+    check("embed", "section vectors: each section gets the sound of the seconds inside it, length 1; a section too "
+          "short to hold a patch still gets its nearest second",
+          len(secs) == 3 and E.cosine(secs[0], a_) > 0.999 and E.cosine(secs[1], b_) > 0.999
+          and E.cosine(secs[2], b_) > 0.999 and all(abs(float(np.linalg.norm(s)) - 1) < 1e-5 for s in secs)
+          and E.section_vectors(np.zeros((0, E.DIM)), 1.0, [{"start": 0, "end": 1}]) == [])
+
+    # groups: 3 sounds x 4 tracks each are found as 3 groups, each kept whole
+    centres = [E.l2norm(rng.standard_normal(E.DIM)) for _ in range(3)]
+    tracks = [E.l2norm(c + 0.6 * E.l2norm(rng.standard_normal(E.DIM))) for c in centres for _ in range(4)]
+    g = E.best_k(tracks)
+    whole = g and all(len(set(g["labels"][i * 4:(i + 1) * 4])) == 1 for i in range(3)) and len(set(g["labels"])) == 3
+    check("embed", "groups of tracks: three sounds, four tracks each, are found as three groups with no track misplaced",
+          bool(whole), str(g))
+    noise = [E.l2norm(rng.standard_normal(E.DIM)) for _ in range(9)]
+    check("embed", "no groups are claimed among unrelated tracks, or with fewer than six tracks (NEGATIVE)",
+          E.best_k(noise) is None and E.best_k(tracks[:5]) is None, str(E.best_k(noise)))
+    check("embed", "against a baseline of unrelated pairs a similarity reads as a percentile; no baseline, no claim",
+          E.percentile(0.805, [i / 100 for i in range(100)]) == 81.0 and E.percentile(0.5, []) is None
+          and E.percentile(2.0, [0.1, 0.2]) == 100.0)
+    pts = E.pca_2d([centres[0]] * 3 + [centres[1]] * 3)
+    check("embed", "the sound map puts two different sounds on opposite sides, and the same sound on one spot",
+          len(pts) == 6 and np.sign(pts[0][0]) != np.sign(pts[3][0]) and pts[0] == pts[1] and E.pca_2d([v]) == [(0.0, 0.0)])
+
+    # the whole path with the stand-in model: kept, deterministic, in step with the timeline, never mixed with real ones
+    blues = write(Path(tmp) / "emb_blues.wav", guitar_blues())
+    edm = write(Path(tmp) / "emb_edm.wav", electronic_track())
+    y_, sr_ = ma.load_audio(str(blues))
+    quiet = Path(tmp) / "emb_blues_quiet.wav"
+    sf_.write(str(quiet), 0.3 * y_, sr_)
+    saved = os.environ.get("MUSIC_TAGGER")
+    os.environ["MUSIC_TAGGER"] = "fake"
+    try:
+        p1 = tagger.predict([str(blues), str(edm), str(quiet)], ma.load_audio)
+        p2 = tagger.predict([str(blues)], ma.load_audio)
+    finally:
+        os.environ.pop("MUSIC_TAGGER", None) if saved is None else os.environ.__setitem__("MUSIC_TAGGER", saved)
+    sb, se, sq = p1[str(blues)], p1[str(edm)], p1[str(quiet)]
+    n_tl = len(sb["timeline"]["voice"]["voice"])
+    check("embed", "the model's per-second sound vectors are kept (not thrown away): one per second, in step with "
+          "its per-second answers, plus a track vector of length 1 named after the model that made it",
+          sb["patch_embeddings"].shape == (n_tl, tagger.EMBED_DIM) and abs(float(np.linalg.norm(sb["embedding"])) - 1) < 1e-3
+          and sb["embed_model"] == tagger.FAKE_EMBED_MODEL != tagger.EMBEDDING[0],
+          f"{sb['patch_embeddings'].shape} for {n_tl} answers")
+    same = E.cosine(sb["embedding"], p2[str(blues)]["embedding"])
+    quieter = E.cosine(sb["embedding"], sq["embedding"])
+    other = E.cosine(sb["embedding"], se["embedding"])
+    check("embed", "the same audio always gives the same vector (1.0); the same track played quieter still sounds the "
+          "same (> 0.99); a different style sounds less alike",
+          same > 0.9999 and quieter > 0.99 and other < quieter - 0.05,
+          f"same {same:.4f}, quieter {quieter:.4f}, other {other:.3f}")
+
+
+def tastetest_checks(tmp):
+    """The tag test on Find music: the deck, the scoring by rank, the answers and questionnaire cleaned, clips from
+    the musician's own recordings, only shareable licences in the pool, and a whole test job (offline)."""
+    import discover
+    import tastetest as T
+    print("\n== Tag test ==")
+    clips = [{"id": f"c{i}", "title": f"clip {i}"} for i in range(8)]
+    d1, d2, d3 = T.deck("generated", clips, "s1"), T.deck("generated", clips, "s1"), T.deck("generated", clips, "s2")
+    cats = lambda st: sorted(T.WORDS[w][0] for w in st["words"])
+    shown = {w for st in d1 for w in st["words"]}
+    check("tagtest", "the test: six clips and the first again at the end; each clip 8 words (3 mood, 3 sound, 2 "
+          "style); the same seed gives the same test, another seed another; every mood and sound word gets shown",
+          len(d1) == T.CLIPS + 1 and d1[-1].get("repeat") and d1[-1]["clip"] == d1[0]["clip"]
+          and all(cats(st) == ["mood"] * 3 + ["sound"] * 3 + ["style"] * 2 for st in d1)
+          and d1 == d2 and d1 != d3
+          and all(w in shown for w, v in T.WORDS.items() if v[0] in ("mood", "sound")),
+          f"{len(shown)} of {len(T.WORDS)} words shown")
+    steps = [{"clip": {"id": "a"}, "words": ["calm", "dark", "warm", "blues"]},
+             {"clip": {"id": "b"}, "words": ["calm", "energetic", "warm", "jazz"]},
+             {"clip": {"id": "a"}, "words": ["dark", "calm", "warm", "blues"], "repeat": True}]
+    picks = T.clean_answers(steps, [["calm", "calm", "metal", "warm", "dark", "blues"], ["warm"], ["calm", "warm"], ["extra"]])
+    check("tagtest", "answers are cleaned: only words that clip showed, each once, at most three, in the order picked; "
+          "steps with nothing stay empty (NEGATIVE)",
+          picks == [["calm", "warm", "dark"], ["warm"], ["calm", "warm"]]
+          and T.clean_answers(steps, "junk") == [[], [], []], str(picks))
+    s = T.score(steps, picks)
+    by = {w["word"]: w for w in s["words"]}
+    # calm: shown 3 times (9 possible), picked 1st twice -> 6/9; warm: 2nd, 1st, 2nd -> 7/9; dark: 3rd once -> 1/6
+    check("tagtest", "scores by rank: first 3, second 2, third 1, over what the word could have earned where it was "
+          "shown; a word never picked scores 0; the repeated clip measures consistency",
+          abs(by["calm"]["score"] - 6 / 9) < 1e-3 and abs(by["warm"]["score"] - 7 / 9) < 1e-3
+          and abs(by["dark"]["score"] - 1 / 6) < 1e-3 and by["jazz"]["score"] == 0 and s["words"][0]["word"] == "warm"
+          and s["consistency"] == round(2 / 3, 2) and s["answered"] == 3, str(s["words"][:3]))
+    same = T.score(steps, [["calm"], [], ["calm"]])["consistency"]
+    apart = T.score(steps, [["calm"], [], ["dark"]])["consistency"]
+    check("tagtest", "consistency: the same picks both times 1.0, none in common 0", same == 1.0 and apart == 0.0)
+    res = {"words": [{"word": w, "category": T.WORDS[w][0], "score": sc} for w, sc in
+                     (("trip hop", .9), ("dark", .8), ("dreamy", .6), ("lush", .5), ("jazz", .4), ("calm", .3), ("pop", 0))]}
+    more, new = [x["word"] for x in T.taste_tags(res, "more")], [x["word"] for x in T.taste_tags(res, "new")]
+    check("tagtest", "what you want: 'more' searches your top words; 'something new' the ones just below them, never "
+          "your top two (NEGATIVE); a word you never picked is never searched; 'sparse' searches as 'minimalist'",
+          more == ["trip hop", "dark", "dreamy", "lush"] and new == ["dreamy", "lush", "jazz", "calm"]
+          and "pop" not in more + new and T.WORDS["sparse"][2] == "minimalist", f"{more} / {new}")
+
+    class Form(dict):
+        def getlist(self, k):
+            v = self.get(k)
+            return v if isinstance(v, list) else []
+    q = T.clean_questionnaire(Form(favourites="Portishead, Massive Attack\n Portishead;Bonobo;x", roles=["play", "hack"],
+                                   platforms=["Bandcamp", "Napster"], want="whatever", styles="  trip   hop  ",
+                                   instrument="guitar"))
+    check("tagtest", "the questionnaire is cleaned: favourites split and de-duplicated, unknown roles, platforms and "
+          "wishes dropped (NEGATIVE), spaces tidied",
+          q["favourites"] == ["Portishead", "Massive Attack", "Bonobo"] and q["roles"] == ["play"]
+          and q["platforms"] == ["Bandcamp"] and q["want"] == "more" and q["styles"] == "trip hop", str(q))
+    recs = [{"id": 1, "title": "Long", "duration": 60, "trim_start": 10, "trim_end": 50},
+            {"id": 2, "title": "Sketch", "duration": 9, "trim_start": 0, "trim_end": None},
+            {"id": 3, "title": "Blip", "duration": 4, "trim_start": 0, "trim_end": None}]
+    own = T.own_clips(recs)
+    check("tagtest", "your own recordings: two 15-second sections inside the part you kept (the trim); a short "
+          "sketch as a whole; a recording too short to judge gives none (NEGATIVE)",
+          [c["rec"] for c in own] == [1, 1, 2] and all(10 <= c["start"] and c["end"] <= 50 for c in own[:2])
+          and all(abs(c["end"] - c["start"] - 15) < 0.2 for c in own[:2]) and (own[2]["start"], own[2]["end"]) == (0, 9),
+          str(own))
+
+    saved = os.environ.get("DATA_DIR")
+    os.environ["DATA_DIR"] = str(Path(tmp) / "tt_data")
+    try:
+        src = Path(tmp) / "tt_src"
+        src.mkdir(exist_ok=True)
+        for n in ("a.wav", "b.wav", "c.wav"):
+            write(src / n, song([("C", ""), ("G", "")], 100, 4, loops=6))
+        (src / "list.csv").write_text("file,title,artist,licence,source_url\n"
+                                      "a.wav,Song A,Artist A,CC BY,https://example.org/a\n"
+                                      "b.wav,Song B,Artist B,CC BY-ND,https://example.org/b\n"
+                                      "c.wav,Song C,Artist C,All rights reserved,\n", encoding="utf-8")
+        added, skipped = T.add_pool(src, src / "list.csv")
+        import soundfile as sf_
+        info = sf_.info(str(T.clips_dir() / "pool" / added[0]["file"])) if added else None
+        check("tagtest", "the open-licence pool takes only licences that allow sharing (CC BY yes; no-derivatives and "
+              "all-rights-reserved no: NEGATIVE), cuts a 15-second clip and keeps the credit",
+              [a["artist"] for a in added] == ["Artist A"] and len(skipped) == 2 and len(T.pool()) == 1
+              and info is not None and abs(info.duration - T.CLIP_SEC) < 0.2, f"{added} / {skipped}")
+        g = T.generated_clip("blues")
+        check("tagtest", "a generated example clip is made once, 15 seconds long",
+              g.is_file() and abs(sf_.info(str(g)).duration - T.CLIP_SEC) < 0.2 and T.generated_clip("blues") == g)
+    finally:
+        os.environ.pop("DATA_DIR", None) if saved is None else os.environ.__setitem__("DATA_DIR", saved)
+
+    # a whole test job, offline: the report leads with your words, and they become the tags
+    steps = T.deck("generated", clips, "x")
+    picks = [[steps[i]["words"][0], steps[i]["words"][1]] for i in range(len(steps))]
+    result = T.score(steps, picks)
+    taste = {"test": result, "tags": T.taste_tags(result, "more"), "source": "generated",
+             "q": T.clean_questionnaire(Form(instrument="piano", roles=["play"], want="more"))}
+    saved = os.environ.get("MUSIC_OFFLINE")
+    os.environ["MUSIC_OFFLINE"] = "1"
+    try:
+        data, report = discover.run_tags([], Path(tmp) / "tt_job", taste=taste)
+    finally:
+        os.environ.pop("MUSIC_OFFLINE", None) if saved is None else os.environ.__setitem__("MUSIC_OFFLINE", saved)
+    tagged = {x["tag"] for cat in data["tags"].values() for x in cat if "your tag test" in (x.get("from") or [])}
+    check("tagtest", "a test with no songs makes a tag job: the report starts with your test (your words, what they "
+          "mean, how steady your picks were), your words become the tags, and there's no empty song table",
+          "## Your tag test" in report and "you play piano" in report and "## Song by song" not in report
+          and {w["tag"] for w in taste["tags"]} <= tagged and data["taste"]["source"] == "generated"
+          and T.WORDS[result["words"][0]["word"]][1] in report, f"{sorted(tagged)}")
 
 
 def learn_checks(tmp):
@@ -2922,6 +3117,36 @@ def community_web_checks(base, files):
           and "evil" not in evil.headers.get("Location", ""))
     import io
     import zipfile
+    # The tag test, signed out: generated clips, answers in, a tag job out; clips can't be fetched by other names
+    import io
+    tt = anon.get(base + "/find/test", timeout=60)
+    seed = re.search(r'name="seed" value="(\w+)"', tt.text)
+    words = re.findall(r'data-word="([^"]+)"', tt.text)
+    clip = re.search(r'src="(/find/clips/generated/\w+\.wav)"', tt.text)
+    got_clip = anon.get(base + clip.group(1), timeout=120) if clip else None
+    bad = [anon.get(base + u, timeout=10).status_code for u in ("/find/clips/generated/..%2Fapp.py",
+                                                                  "/find/clips/pool/nope.ogg", "/find/clips/x/blues.wav")]
+    sent = anon.post(base + "/find/test", data={"source": "generated", "seed": seed.group(1) if seed else "",
+                                                 "answers": json.dumps([[words[0], words[1]]]), "instrument": "cello",
+                                                 "want": "new"}, allow_redirects=False, timeout=30)
+    tjob = sent.headers.get("Location", "").rsplit("/", 1)[-1]
+    t0 = time.time()
+    while tjob and time.time() - t0 < 120 and anon.get(f"{base}/jobs/{tjob}/status", timeout=10).json()["state"] not in ("done", "error"):
+        time.sleep(1)
+    tdata = anon.get(f"{base}/jobs/{tjob}/files/tags.json", timeout=10).json() if tjob else {}
+    empty = anon.post(base + "/find/test", data={"source": "generated", "seed": "x", "answers": "[]"},
+                      allow_redirects=False, timeout=10)
+    check("community", "the tag test end to end: the page shows clips with words that explain themselves, a clip "
+          "plays, the answers make a tag job led by your words; other file names are refused, and an empty test "
+          "starts no job (NEGATIVE)",
+          tt.ok and len(words) == 8 * 7 and "Your favourite musicians" in tt.text
+          and got_clip is not None and got_clip.ok and got_clip.headers.get("Content-Type", "").startswith("audio/")
+          and all(b == 404 for b in bad) and sent.status_code == 302
+          and (tdata.get("taste") or {}).get("q", {}).get("instrument") == "cello"
+          and (tdata.get("taste") or {}).get("test", {}).get("answered") == 1
+          and empty.status_code == 302 and "empty=1" in empty.headers.get("Location", ""),
+          f"{len(words)} words, clip {got_clip.status_code if got_clip else None}, bad {bad}, job {tjob[:8]}")
+
     # Show or hide parts: the panel offers every part the page has (every tab, every marked part) and nothing it
     # hasn't; the parts at the top of a track keep their text; the choice is kept per account, checked, and private
     offered = set(re.findall(r'<input type="checkbox" value="([\w-]+)" checked>', pro))
@@ -3080,6 +3305,14 @@ def main():
             learn_checks(tmp)
         except Exception:
             check("learn", "learn checks ran", False, traceback.format_exc(limit=3))
+        try:
+            embedding_checks(tmp)
+        except Exception:
+            check("embed", "embedding checks ran", False, traceback.format_exc(limit=3))
+        try:
+            tastetest_checks(tmp)
+        except Exception:
+            check("tagtest", "tag test checks ran", False, traceback.format_exc(limit=3))
         try:
             model_memory_checks(tmp)
         except Exception:

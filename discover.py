@@ -293,6 +293,40 @@ def lastfm(song, cache):
     return _ranked(items, song["artist"])
 
 
+def artist_tags(name, cache):
+    """{tag: 0-1} for an artist named by the listener (a favourite), from MusicBrainz: its official genres and its
+    tags, for the best match scoring 90 or more. Returns (tags, mbid, the name as MusicBrainz spells it)."""
+    q = '"' + name.replace('"', "") + '"'
+
+    def find():
+        data = json.loads(_get("https://musicbrainz.org/ws/2/artist?fmt=json&limit=3&query=" +
+                               urllib.parse.quote(f"artist:{q}"), host_gap=1.1))
+        hits = [a for a in data.get("artists", []) if int(a.get("score", 0)) >= 90]
+        return {"id": hits[0]["id"], "name": hits[0]["name"]} if hits else {}
+    hit = cache.get(f"mb:artistsearch:{key(name)}", find)
+    if not hit:
+        return {}, None, None
+    aid = hit["id"]
+    a = cache.get(f"mb:artist:{aid}", lambda: json.loads(_get(
+        f"https://musicbrainz.org/ws/2/artist/{aid}?inc=genres+tags&fmt=json", host_gap=1.1)))
+    return {**_ranked(a.get("tags", []), hit["name"]), **_ranked(a.get("genres", []), hit["name"])}, aid, hit["name"]
+
+
+# Where the listener finds music (the questionnaire): their platforms' links come first for each artist found.
+ARTIST_SEARCH = {"Spotify": "https://open.spotify.com/search/{q}", "YouTube": "https://www.youtube.com/results?search_query={q}",
+                 "Bandcamp": "https://bandcamp.com/search?q={q}", "SoundCloud": "https://soundcloud.com/search?q={q}",
+                 "Apple Music": "https://music.apple.com/search?term={q}"}
+
+
+def artist_links(name, mbid, platforms=()):
+    """Where to listen to an artist: the listener's own platforms first, then MusicBrainz, Bandcamp and YouTube."""
+    q = urllib.parse.quote(name)
+    order = [p for p in platforms if p in ARTIST_SEARCH] + ["Bandcamp", "YouTube"]
+    out = {p: ARTIST_SEARCH[p].format(q=q) for p in dict.fromkeys(order)}
+    out["MusicBrainz"] = f"https://musicbrainz.org/artist/{mbid}"
+    return out
+
+
 def lookup(song, cache):
     """Tags others give this song or its artist: {tag: 0-1}, plus where they came from."""
     tags, sources = {}, []
@@ -497,7 +531,7 @@ def listener_counts(mbids, cache):
     return out
 
 
-def lesser_known(agg, known, cache, extra_tags=(), n=12):
+def lesser_known(agg, known, cache, extra_tags=(), n=12, platforms=()):
     """Artists with the list's sound that fewer people listen to. Searched by the list's most specific tags (pairs
     first: two tags together narrow the field), minus the artists already in the list, kept only between
     MIN_LISTENERS and a ceiling below the list's own artists, and ranked by how many of the list's tags they carry.
@@ -532,11 +566,8 @@ def lesser_known(agg, known, cache, extra_tags=(), n=12):
     # Among equally good matches, the ones more people already enjoy first: all of them are well below the
     # list's own artists anyway, and a few hundred listeners says more about a record than a handful.
     out.sort(key=lambda x: (-x["match"], -x["listeners"]))
-    q = urllib.parse.quote
     for x in out[:n]:
-        x["links"] = {"MusicBrainz": f"https://musicbrainz.org/artist/{x['mbid']}",
-                      "Bandcamp": f"https://bandcamp.com/search?q={q(x['name'])}",
-                      "YouTube": f"https://www.youtube.com/results?search_query={q(x['name'])}"}
+        x["links"] = artist_links(x["name"], x["mbid"], platforms)
     return out[:n], seeds
 
 
@@ -548,8 +579,15 @@ def parse_description(text):
 
 
 def run_tags(files, out_dir, song_text=None, playlist_url=None, progress=None, cache_dir=None, context=None,
-             description=None):
-    """The tag job. Writes tags_report.md and tags.json into out_dir; returns the report text."""
+             description=None, taste=None):
+    """The tag job. Writes tags_report.md and tags.json into out_dir; returns the report text.
+    taste: the tag test (tastetest.py) - {"test": its score, "tags": the words to search, "q": the questionnaire}.
+    Its words are the listener's own, so they lead the searches; the questionnaire adds a playlist, preferred
+    styles and favourite musicians (looked up, and left out of the suggestions since they're known already)."""
+    taste = taste or {}
+    q = taste.get("q") or {}
+    playlist_url = playlist_url or q.get("playlist") or None
+    description = ", ".join(x for x in (description, q.get("styles")) if x) or None
     import musicanalyze as ma
     import tagger
     progress = progress or (lambda msg: None)
@@ -629,7 +667,19 @@ def run_tags(files, out_dir, song_text=None, playlist_url=None, progress=None, c
         songs.append({"name": _display(s), "weight": NAME_WEIGHT, "tags": name_tags(crowd),
                       "from": s.get("sources", []), "artist": s.get("found_artist") or s.get("artist"),
                       "artist_id": s.get("artist_id"), "audio": False, "found": bool(crowd)})
-    if named and offline():
+    # 4. favourite musicians (the questionnaire): their tags count like a song known by name
+    for i, name in enumerate(q.get("favourites") or [], 1):
+        if offline():
+            break
+        progress(f"Looking up favourite {i} of {len(q['favourites'])}: {name}…")
+        try:
+            crowd, aid, found_name = artist_tags(name, cache)
+        except (OSError, ValueError, KeyError):
+            crowd, aid, found_name = {}, None, None
+        songs.append({"name": f"{found_name or name} (a favourite)", "weight": NAME_WEIGHT, "tags": name_tags(crowd),
+                      "from": ["MusicBrainz"] if crowd else [], "artist": found_name or name, "artist_id": aid,
+                      "audio": False, "found": bool(crowd), "favourite": True})
+    if (named or q.get("favourites")) and offline():
         notes.append("Looking songs up by name is switched off on this server, so we could only use the songs "
                      "you uploaded.")
     missing = [s["name"] for s in songs if not s["audio"] and not s.get("found")]
@@ -640,6 +690,19 @@ def run_tags(files, out_dir, song_text=None, playlist_url=None, progress=None, c
 
     usable = [s for s in songs if s["audio"] or s.get("found")]
     agg = aggregate(usable)
+    test_tags = taste.get("tags") or []
+    if test_tags:  # the tag test: the listener's own words, in their own ranking, merged into the tags
+        cat_of = {"style": "style", "mood": "mood", "sound": "sound"}
+        for w in test_tags:
+            rows = agg.setdefault(cat_of.get(w["category"], "sound"), [])
+            have = next((x for x in rows if key(x["tag"]) == key(w["tag"])), None)
+            if have:
+                have["score"] = max(have["score"], w["score"])
+                have["from"] = sorted(set(have.get("from") or []) | {"your tag test"})
+            else:
+                rows.append({"tag": w["tag"], "score": w["score"], "songs": 0, "from": ["your tag test"]})
+        for rows in agg.values():
+            rows.sort(key=lambda x: -x["score"])
     asked = parse_description(description)
     if asked:  # the listener's own words: shown as theirs, searched first
         agg["asked"] = [{"tag": t, "score": 1.0, "songs": 0, "from": ["you"]} for t in asked]
@@ -648,16 +711,21 @@ def run_tags(files, out_dir, song_text=None, playlist_url=None, progress=None, c
     for t in reversed(asked):  # your words lead the searches too
         plan["styles"].insert(0, {"tag": t, "score": 1.0, "songs": 0, "from": ["you"], "links": links(t)})
     artists, searched = [], []
-    if not offline() and (agg.get("style") or asked):
+    # the test's style words first, then its other words, then what you typed: all yours, so all searched first
+    test_first = [w["tag"] for w in test_tags if w["category"] == "style"] + \
+        [w["tag"] for w in test_tags if w["category"] != "style"]
+    extra = list(dict.fromkeys(test_first + asked))
+    if not offline() and (agg.get("style") or extra):
         progress("Looking for lesser-known artists with this sound…")
         try:
-            artists, searched = lesser_known(agg, known, cache, extra_tags=asked)
+            artists, searched = lesser_known(agg, known, cache, extra_tags=extra, platforms=q.get("platforms") or ())
         except (OSError, ValueError, KeyError) as e:
             notes.append(f"We couldn't look for lesser-known artists this time ({str(e)[:120]}).")
     data = {"list_name": list_name, "songs": songs, "tags": agg, "search": plan, "notes": notes,
             "lesser_known": artists, "searched_tags": searched,
             "weights": {"audio": AUDIO_WEIGHT, "name_only": NAME_WEIGHT},
-            "model": tagger.backend(), "credit": tagger.CREDIT if model else None}
+            "model": tagger.backend(), "credit": tagger.CREDIT if model else None,
+            "taste": {k: v for k, v in taste.items() if k in ("test", "tags", "q", "source")} or None}
     (out_dir / "tags.json").write_text(json.dumps(data, indent=2, default=list), encoding="utf-8")
     report = tag_report(data)
     (out_dir / "tags_report.md").write_text(report, encoding="utf-8")
@@ -682,15 +750,64 @@ def _fmt(tags, n=8):
     return ", ".join(f"{t['tag']} ({round(100 * t['score'])}%)" for t in tags[:n]) or "—"
 
 
+def taste_section(taste):
+    """The tag test, in the report: the words you picked, strongest first, with what they mean."""
+    import tastetest
+    test, q = taste.get("test") or {}, taste.get("q") or {}
+    L = ["## Your tag test", ""]
+    src = {"own": "sections of your own recordings", "pool": "open-licence clips",
+           "generated": "computer-generated example clips"}.get(taste.get("source"), "clips")
+    L.append(f"You described {test.get('answered', 0)} clips ({src}), picking the words that fit best, in order. "
+             "Each word's score is how strongly you picked it whenever it was offered (first choice counts 3, "
+             "second 2, third 1).")
+    L.append("")
+    liked = [w for w in test.get("words", []) if w["score"] > 0]
+    for w in liked[:10]:
+        meaning = tastetest.WORDS.get(w["word"], ("", ""))[1]
+        offered = f"for {w['picked']} of the {w['shown']} clips it was offered for" if w["shown"] > 1 else \
+            "for the one clip it was offered for"
+        L.append(f"- **{w['word']}** ({round(100 * w['score'])}%, picked {offered}): {meaning}")
+    if not liked:
+        L.append("- You didn't pick any words, so the results come from the questionnaire alone.")
+    never = [w["word"] for w in test.get("words", []) if w["score"] == 0 and w["shown"] >= 2]
+    if never:
+        L += ["", "Offered more than once and never picked: " + ", ".join(never[:8]) + "."]
+    c = test.get("consistency")
+    if c is not None:
+        L += ["", f"The last clip was the first one again. You picked {round(100 * c)}% of the same words both times"
+              + (": your picks are steady, so these tags can be trusted." if c >= 0.5 else
+                 ": they changed quite a bit, which is normal for a first try. Take the test again to firm them up.")]
+    about = []
+    if q.get("instrument"):
+        about.append(f"you play {q['instrument']}")
+    if q.get("roles"):
+        about.append("you " + ", ".join(tastetest.ROLES[r].lower() for r in q["roles"]))
+    if q.get("want"):
+        about.append("you want " + tastetest.WANTS[q["want"]].lower())
+    if about:
+        L += ["", "From your answers: " + "; ".join(about) + "."]
+    searched = [w["tag"] for w in taste.get("tags") or []]
+    if searched:
+        L += ["", "Searched with: **" + ", ".join(searched) + "**" +
+              (" (the words just below your favourites, to take you somewhere new)" if q.get("want") == "new" else "")
+              + "."]
+    return L + [""]
+
+
 def tag_report(d):
     L = ["# Tags for finding new music", ""]
+    if d.get("taste"):
+        L += taste_section(d["taste"])
     n_audio = sum(s["audio"] for s in d["songs"])
     n_name = len(d["songs"]) - n_audio
     head = f"**{d['list_name']}** — " if d.get("list_name") else ""
     plural = lambda n, w: f"{n} {w}{'' if n == 1 else 's'}"
     counts = " and ".join(x for x in (n_audio and plural(n_audio, "song") + " listened to",
                                       n_name and plural(n_name, "song") + " looked up by name") if x)
-    L.append(f"{head}{counts}. Each percentage shows how much of your list a tag describes" +
+    if not d["songs"]:
+        L.append("These tags come from your tag test.")
+    else:
+        L.append(f"{head}{counts}. Each percentage shows how much of your list a tag describes" +
              (f". Songs we listened to count {AUDIO_WEIGHT:g} and songs we only know by name count {NAME_WEIGHT:g}, "
               "because their tags are other listeners' words for the artist rather than something we heard."
               if n_audio and n_name else
@@ -761,7 +878,7 @@ def tag_report(d):
         if p["skip_artists"]:
             L += ["", "Already on your list, so you can skip them in the results: " + ", ".join(p["skip_artists"][:30])]
         L.append("")
-    L += ["## Song by song", "", "| Song | Counted as | Top tags |", "|---|---|---|"]
+    L += ["## Song by song", "", "| Song | Counted as | Top tags |", "|---|---|---|"] if d["songs"] else []
     for s in d["songs"]:
         flat = sorted(((v, k) for cat in s["tags"].values() for k, v in cat.items()), reverse=True)[:6]
         how = (f"listened ({', '.join(s['from'])})" if s["audio"] else

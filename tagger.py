@@ -65,6 +65,11 @@ POSITIVE = {"voice": "voice", "gender": "female", "acoustic": "acoustic", "elect
 # The mood/theme head also names uses ("advertising", "trailer"): not something a listener searches by.
 USE_THEMES = {"advertising", "commercial", "corporate", "background", "documentary", "sport", "trailer", "game",
               "motivational", "children", "christmas", "holiday", "movie", "film", "travel"}
+# The per-second embeddings (1280 numbers each) are kept too: embeddings.py turns them into one vector per track
+# and per section, for "sounds like" comparisons. Each vector is stored with the model that made it, so vectors from
+# two different models (or the test stand-in) are never compared.
+EMBED_DIM = 1280
+FAKE_EMBED_MODEL = "fake-spectrum-1"  # the stand-in's vectors live in a space of their own
 CREDIT = ("Style, mood and instrument tags use Essentia models by the Music Technology Group, Universitat Pompeu "
           "Fabra (CC BY-NC-SA 4.0, non-commercial use).")
 
@@ -174,16 +179,52 @@ def _predict_files(npy_files):
                 keep = np.argsort(-p.mean(axis=0))[:TIMELINE_CLASSES]
                 timeline[key] = {classes[i]: [round(float(v), 2) for v in p[:, i]] for i in keep}
         res["timeline"] = timeline
+        np.save(_emb_path(f), embs.astype(np.float16))  # per-second embeddings, read back by predict()
         results.append(res)
     return results
 
 
+def _emb_path(npy):
+    """Where the model process leaves a song's per-second embeddings: next to its audio, in the temp folder."""
+    return str(npy)[:-4] + ".emb.npy"
+
+
+def embed_model():
+    """The name stored with every embedding: the model's, or the stand-in's."""
+    return FAKE_EMBED_MODEL if backend() == "fake" else EMBEDDING[0]
+
+
 # ---------------------------------------------------------------- fake backend (tests)
+FAKE_BANDS = 32
+
+
+def _fake_embeddings(a):
+    """Stand-in per-second embeddings: each patch's log spectrum in 32 bands (geometric, 40 Hz - 8 kHz, level
+    removed) projected to 1280 numbers by a fixed random matrix. Deterministic, and like the real ones where the
+    tests need it: the same audio gives the same vectors, and audio with a similar spectrum points the same way."""
+    import numpy as np
+    n = max(1, int(len(a) / SR / PATCH_SEC) - 1)  # as many as the stand-in's timeline has
+    win, hop = (PATCH - 1) * HOP + FRAME, PATCH_HOP * HOP  # one patch: 2.05 s, one a second
+    edges = np.geomspace(40, SR / 2, FAKE_BANDS + 1)
+    freqs = np.fft.rfftfreq(win, 1 / SR)
+    band = np.clip(np.searchsorted(edges, freqs) - 1, 0, FAKE_BANDS - 1)
+    proj = np.random.default_rng(EMBED_DIM).standard_normal((FAKE_BANDS, EMBED_DIM)).astype(np.float32)
+    out = []
+    for i in range(n):
+        seg = np.asarray(a[i * hop:i * hop + win], dtype=np.float32)
+        seg = np.pad(seg, (0, win - len(seg)))
+        power = np.bincount(band, np.abs(np.fft.rfft(seg)) ** 2, minlength=FAKE_BANDS)
+        feat = np.log10(1e-10 + power / np.maximum(1, np.bincount(band, minlength=FAKE_BANDS)))
+        out.append((feat - feat.mean()) @ proj)
+    return np.array(out, dtype=np.float32)
+
+
 def _fake_predict(npy_files):
     import numpy as np
     out = []
     for f in npy_files:
         a = np.load(f)
+        np.save(_emb_path(f), _fake_embeddings(a).astype(np.float16))
         bright = float(np.mean(np.abs(np.diff(a)))) / (float(np.mean(np.abs(a))) + 1e-9)  # crude: more highs -> more "electronic"
         n = max(1, int(len(a) / SR / PATCH_SEC) - 1)
         out.append({
@@ -211,6 +252,12 @@ def summarise(raw):
            "moods": top(moods, 5, 0.06),
            "instruments": top(raw.get("instruments", {}), 5, 0.12),
            "instrument_scores": raw.get("instruments", {})}  # all 40, for the musician's "instruments we hear"
+    pe = raw.get("patch_embeddings")
+    if pe is not None and len(pe):
+        import embeddings
+        out["patch_embeddings"] = pe  # in memory only: per second, for section vectors once the sections are known
+        out["embedding"] = embeddings.l2norm(pe.mean(axis=0))  # the whole track
+        out["embed_model"] = raw.get("embed_model")
     for key, pos in POSITIVE.items():
         if key in raw:
             out[key] = raw[key].get(pos, next((v for c, v in raw[key].items() if c.replace("_", "") == pos), None))
@@ -289,6 +336,11 @@ def predict(paths, load_audio, timeout=900):
                 tail = (proc.stderr or "").strip().splitlines()[-3:]
                 raise RuntimeError(f"style model failed (exit {proc.returncode}): {' | '.join(tail)[:300]}")
             raw = json.loads(out.read_text(encoding="utf-8"))
+        for f, r in zip(npys, raw):  # the per-second embeddings, read before the temp folder goes
+            e = Path(_emb_path(f))
+            if e.exists():
+                r["patch_embeddings"] = np.load(e).astype(np.float32)
+                r["embed_model"] = embed_model()
     return {p: summarise(r) for p, r in zip(paths, raw)}
 
 

@@ -453,6 +453,8 @@ def _job_title(d):
     if st.get("mode") == "tags":
         names = [ln.strip() for ln in (st.get("songs") or "").splitlines() if ln.strip()]
         what = title or ", ".join(names[:2]) + (f" +{len(names) - 2} more" if len(names) > 2 else "")
+        if st.get("taste") and not what:
+            return "Tag test"
         return "Tags: " + (what or ("playlist" if st.get("playlist") else "songs"))
     return ("Style: " + title if st.get("mode") == "style" and title else title) or "Analysis"
 
@@ -1294,6 +1296,96 @@ def demo(slug):
                          message=f"Making the demo: you're in line, with {ahead} ahead of you…" if ahead
                          else "Making the demo (only the first visitor waits)…")
             job_queue.put(job_id)
+    return redirect(url_for("job", job_id=job_id))
+
+
+# ---------------------------------------------------------------- the tag test (tastetest.py)
+def _test_clips(source, u):
+    """The clips a test can use from this source, with the address the page plays each from; [] if none."""
+    import tastetest
+    if source == "own":
+        if not u:
+            return []
+        recs = [r for r in accounts.recordings(u["id"]) if (REC_DIR / str(u["id"]) / r["file"]).is_file()]
+        return [{**c, "src": url_for("recording_audio", rec_id=c["rec"]) + f"#t={c['start']},{c['end']}", "own": True}
+                for c in tastetest.own_clips(recs[:6])]
+    if source == "pool":
+        return [{**c, "src": url_for("test_clip", kind="pool", name=c["file"])} for c in tastetest.pool()]
+    return [{"id": cid, "title": what, "src": url_for("test_clip", kind="generated", name=cid + ".wav")}
+            for cid, what in tastetest.GENERATED]
+
+
+@app.get("/find/test")
+def find_test():
+    """The tag test: pick the words that fit each clip best, in order, then a few questions. Clips: your own
+    recordings when you have some, else open-licence clips when the server has them, else generated examples."""
+    import tastetest
+    u = current_user()
+    available = {s: bool(_test_clips(s, u)) for s in ("own", "pool", "generated")}
+    source = request.args.get("source")
+    if source not in available or not available[source]:
+        source = next(s for s in ("own", "pool", "generated") if available[s])
+    seed = request.args.get("seed") or uuid.uuid4().hex[:12]
+    steps = tastetest.deck(source, _test_clips(source, u), seed)
+    words = {w: {"category": v[0], "meaning": v[1]} for w, v in tastetest.WORDS.items()}
+    return render_template("find_test.html", steps=steps, source=source, seed=seed, available=available,
+                           words=words, picks=tastetest.PICKS, roles=tastetest.ROLES, platforms=tastetest.PLATFORMS,
+                           wants=tastetest.WANTS)
+
+
+@app.get("/find/clips/<kind>/<name>")
+def test_clip(kind, name):
+    """A clip for the tag test: a generated example (made on first use) or an open-licence clip from the pool."""
+    import tastetest
+    if kind == "generated" and name.endswith(".wav") and name[:-4] in dict(tastetest.GENERATED):
+        path = tastetest.generated_clip(name[:-4])
+        mime = "audio/wav"
+    elif kind == "pool" and any(c["file"] == name for c in tastetest.pool()):
+        path = tastetest.clips_dir() / "pool" / name
+        mime = "audio/ogg"
+    else:
+        abort(404)
+    return send_file(path, mimetype=mime, conditional=True, max_age=86400)
+
+
+@app.post("/find/test")
+def find_test_done():
+    """The test's answers and the questionnaire -> a Find music job, searched with your own words."""
+    import tastetest
+    u = current_user()
+    source = request.form.get("source")
+    if source not in ("own", "pool", "generated"):
+        abort(400)
+    steps = tastetest.deck(source, _test_clips(source, u), (request.form.get("seed") or "")[:40])
+    try:
+        answers = json.loads(request.form.get("answers") or "[]")
+    except ValueError:
+        answers = []
+    picks = tastetest.clean_answers(steps, answers)
+    q = tastetest.clean_questionnaire(request.form)
+    if q["playlist"] and not re.match(r"^(https?://|spotify:)", q["playlist"]):
+        q["playlist"] = ""
+    result = tastetest.score(steps, picks)
+    if not result["answered"] and not (q["favourites"] or q["styles"] or q["playlist"]):
+        return redirect(url_for("find_test", source=source, empty=1))
+    if _too_many_uploads():
+        return form_page(f"You've started {UPLOADS_PER_HOUR} analyses in the last hour, which is our limit. "
+                         "Give it a little while and try again.", 429)
+    cleanup_old_jobs()
+    job_id = uuid.uuid4().hex
+    d = DATA_DIR / job_id
+    (d / "input").mkdir(parents=True)
+    # what each clip was, so a later look at your own words knows which section of which recording you described
+    result["answers"] = [{"clip": {k: s["clip"].get(k) for k in ("id", "rec", "start", "end", "title")},
+                          "shown": s["words"], "picked": pk, "repeat": bool(s.get("repeat"))} for s, pk in zip(steps, picks)]
+    taste = {"test": result, "tags": tastetest.taste_tags(result, q["want"]), "q": q, "source": source}
+    ahead = job_queue.qsize()
+    write_status(d, state="queued", mode="tags", files=[], visitor=_browser_id(create=True), playlist=q["playlist"],
+                 songs="", description="", taste=taste, created=time.time(),
+                 message=f"You're in line, with {ahead} ahead of you…" if ahead else "Starting…")
+    if u:
+        accounts.save_job(u["id"], job_id, _job_title(d))
+    job_queue.put(job_id)
     return redirect(url_for("job", job_id=job_id))
 
 
