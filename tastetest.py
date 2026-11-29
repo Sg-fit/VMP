@@ -20,6 +20,10 @@ Scoring: a word picked first scores 3, second 2, third 1; its score is what it e
 earned in the clips it was shown with (0-1). The last clip repeats the first, which measures how consistent the
 picks are (shared words in the two picks, over the words picked).
 
+Sending the test to other people: a link (accounts.create_test_link) freezes one deck, so everyone hears the same
+clips with the same words. compare() lays their answers side by side with the same scoring, added up over people;
+csv_rows() gives one row per person for a spreadsheet.
+
 Usage
     python tastetest.py --add-pool <folder of audio> <manifest.csv>
       manifest.csv columns: file, title, artist, licence, source_url (one row per track). A 15-second clip is cut
@@ -32,6 +36,7 @@ import json
 import os
 import random
 import sys
+import time
 from pathlib import Path
 
 # The words. Each: category, a plain definition, and the tag it searches (MusicBrainz/Last.fm/Bandcamp spelling).
@@ -202,10 +207,10 @@ def clean_answers(steps, answers):
     return out
 
 
-def score(steps, picks):
-    """Word scores from the picks: points earned over the most the word could have earned in the clips that showed
-    it (0-1), the repeat included. -> {"words": [{word, category, score, shown, picked}], "consistency": 0-1 or
-    None, "answered": clips with at least one pick}."""
+def _points(steps, picks):
+    """Points each word earned (3/2/1 by rank), the most it could have earned (3 for each clip that showed it), and
+    how many clips it was picked for. score() and compare() both count from here, so one person scores the same
+    alone as in a group."""
     earned, possible, picked = {}, {}, {}
     for step, got in zip(steps, picks):
         for w in step["words"]:
@@ -213,6 +218,14 @@ def score(steps, picks):
         for rank, w in enumerate(got):
             earned[w] = earned.get(w, 0) + RANK_POINTS[rank]
             picked[w] = picked.get(w, 0) + 1
+    return earned, possible, picked
+
+
+def score(steps, picks):
+    """Word scores from the picks: points earned over the most the word could have earned in the clips that showed
+    it (0-1), the repeat included. -> {"words": [{word, category, score, shown, picked}], "consistency": 0-1 or
+    None, "answered": clips with at least one pick}."""
+    earned, possible, picked = _points(steps, picks)
     words = [{"word": w, "category": WORDS[w][0], "score": round(earned.get(w, 0) / possible[w], 3),
               "shown": possible[w] // RANK_POINTS[0], "picked": picked.get(w, 0)} for w in possible]
     words.sort(key=lambda x: (-x["score"], -x["picked"], x["word"]))
@@ -221,6 +234,77 @@ def score(steps, picks):
         a, b = set(picks[0]), set(picks[-1])
         consistency = round(len(a & b) / len(a | b), 2)
     return {"words": words, "consistency": consistency, "answered": sum(1 for p in picks if p)}
+
+
+CLIP_KEYS = ("id", "title", "file", "artist", "licence", "source_url")
+
+
+def frozen(steps):
+    """A deck as a link keeps it: each clip by what it is (not where it plays from), its words, and the repeat flag.
+    A sent test must not change when the pool does, or people's answers couldn't be laid side by side."""
+    return [{"clip": {k: s["clip"][k] for k in CLIP_KEYS if s["clip"].get(k) is not None}, "words": list(s["words"]),
+             **({"repeat": True} if s.get("repeat") else {})} for s in steps]
+
+
+def compare(steps, all_picks):
+    """Everyone's answers to one fixed test, side by side. all_picks: one clean_answers() list per person.
+    -> {"people": who answered at least one clip, "words": pooled scores (the same rule as score(): points
+    earned over points possible, added up over those people) with how many people picked each word at least once,
+    "clips": per clip (not the repeat), each picked word with how many people picked it and, when one word leads,
+    the share of people who picked it (None on a tie at the top), "consistency": the mean of everyone's repeat-clip overlap, with how many it's from}."""
+    answered = [p for p in all_picks if any(p)]  # nothing picked: nothing to say about the words
+    earned, possible, people = {}, {}, {}
+    cons = []
+    for picks in answered:
+        e, p, k = _points(steps, picks)
+        for w in p:
+            possible[w] = possible.get(w, 0) + p[w]
+            earned[w] = earned.get(w, 0) + e.get(w, 0)
+            if k.get(w):
+                people[w] = people.get(w, 0) + 1
+        c = score(steps, picks)["consistency"]
+        if c is not None:
+            cons.append(c)
+    words = [{"word": w, "category": WORDS[w][0], "score": round(earned[w] / possible[w], 3),
+              "people": people.get(w, 0)} for w in possible]
+    words.sort(key=lambda x: (-x["score"], -x["people"], x["word"]))
+    clips = []
+    for i, step in enumerate(steps):
+        if step.get("repeat"):
+            continue
+        took = [p[i] for p in answered if i < len(p) and p[i]]
+        counts = {}
+        for got in took:
+            for w in got:
+                counts[w] = counts.get(w, 0) + 1
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], step["words"].index(kv[0])))
+        # agreement only when one word leads: with a tie at the top, no word stands for the clip
+        leads = bool(ranked) and (len(ranked) == 1 or ranked[0][1] > ranked[1][1])
+        clips.append({"clip": step["clip"], "answered": len(took), "words": ranked,
+                      "agree": round(ranked[0][1] / len(took), 2) if took and leads else None})
+    return {"people": len(answered), "words": words, "clips": clips,
+            "consistency": round(sum(cons) / len(cons), 2) if cons else None, "consistency_from": len(cons)}
+
+
+def csv_rows(steps, responses):
+    """One row per person: who and when, their picks for each clip in order (best first), how steady they were on
+    the repeat, and their answers to the questions. responses: [{"name", "created", "picks", "q"}]."""
+    head = ["name", "when (UTC)"]
+    head += [f"clip {i + 1}{' (repeat)' if s.get('repeat') else ''}: {s['clip'].get('title', '')}"
+             for i, s in enumerate(steps)]
+    head += ["consistency", "styles", "playlist", "favourite musicians", "instrument", "roles", "where they find music",
+             "want"]
+    rows = [head]
+    for r in responses:
+        picks, q = clean_answers(steps, r["picks"]), r["q"]
+        res = score(steps, picks)
+        rows.append([r.get("name") or "", time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["created"]))]
+                    + [" > ".join(p) for p in picks]
+                    + ["" if res["consistency"] is None else res["consistency"], q.get("styles", ""),
+                       q.get("playlist", ""), "; ".join(q.get("favourites", [])), q.get("instrument", ""),
+                       "; ".join(ROLES.get(x, x) for x in q.get("roles", [])),
+                       "; ".join(q.get("platforms", [])), WANTS.get(q.get("want"), "")])
+    return rows
 
 
 def taste_tags(result, want="more"):

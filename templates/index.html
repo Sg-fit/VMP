@@ -196,7 +196,8 @@
       own words. Or give us a few songs (files, a playlist link or just their names) and we'll work out what they
       have in common. Either way, the searches reach artists the big apps tend to skip.</p>
     <p><a class="btn primary" href="{{ url_for('find_test') }}">Take the tag test →</a>
-      <span class="muted small">about 3 minutes · or start from songs below</span></p>
+      <span class="muted small">about 3 minutes · or start from songs below{% if user %} ·
+        <a href="{{ url_for('test_links_page') }}">send it to other people</a>{% endif %}</span></p>
     </div>
   </div>
     <div class="peek" data-only="musician" aria-label="A look inside a report">

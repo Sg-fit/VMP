@@ -108,6 +108,14 @@ def init(path):
             CREATE TABLE IF NOT EXISTS flags (
                 kind TEXT NOT NULL, item_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created REAL NOT NULL,
                 PRIMARY KEY (kind, item_id, user_id));
+            CREATE TABLE IF NOT EXISTS test_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE,
+                owner_id INTEGER NOT NULL REFERENCES users(id), label TEXT NOT NULL, source TEXT NOT NULL,
+                steps TEXT NOT NULL, open INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS test_responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, link_id INTEGER NOT NULL REFERENCES test_links(id),
+                name TEXT NOT NULL DEFAULT '', picks TEXT NOT NULL, q TEXT NOT NULL, created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS responses_by_link ON test_responses(link_id, created);
         """)
 
 
@@ -611,6 +619,89 @@ def in_group_with_share(user_id, job_id):
                           "WHERE s.job_id = ? AND m.user_id = ?", (job_id, user_id)).fetchone() is not None
 
 
+# ---------------------------------------------------------------- the tag test, sent to other people
+# A link holds one fixed test (its clips and words, frozen when it's made), so everyone who takes it hears the same
+# clips and their answers can be laid side by side. The people who take it need no account; what they send (their
+# picks, their answers to the questions, a name if they give one) goes to the link's owner and nowhere else.
+MAX_TEST_LINKS = 20      # per account
+MAX_RESPONSES = 500      # per link, so one link can't fill the disk
+TEST_CODE_BYTES = 6      # 12 hex characters: not guessable by trying
+
+
+def create_test_link(user_id, label, source, steps):
+    """A new link for this fixed test. Returns its id, or None at the limit."""
+    import secrets
+    with _connect() as db:
+        if db.execute("SELECT COUNT(*) FROM test_links WHERE owner_id = ?", (user_id,)).fetchone()[0] >= MAX_TEST_LINKS:
+            return None
+        return db.execute("INSERT INTO test_links (code, owner_id, label, source, steps, created) VALUES (?, ?, ?, ?, ?, ?)",
+                          (secrets.token_hex(TEST_CODE_BYTES), user_id, (label or "").strip()[:80] or "Tag test",
+                           source, json.dumps(steps), time.time())).lastrowid
+
+
+def _link(row):
+    return {**dict(row), "steps": json.loads(row["steps"]), "open": bool(row["open"])} if row else None
+
+
+def test_links(user_id):
+    with _connect() as db:
+        rows = db.execute("SELECT l.*, (SELECT COUNT(*) FROM test_responses r WHERE r.link_id = l.id) AS responses "
+                          "FROM test_links l WHERE owner_id = ? ORDER BY created DESC", (user_id,)).fetchall()
+    return [_link(r) for r in rows]
+
+
+def test_link(user_id, link_id):
+    """One of your links, or None (not yours, or no such link)."""
+    with _connect() as db:
+        return _link(db.execute("SELECT * FROM test_links WHERE id = ? AND owner_id = ?", (link_id, user_id)).fetchone())
+
+
+def test_link_by_code(code):
+    """The link someone was sent, by its code (with its owner's name, to say who asked), or None."""
+    with _connect() as db:
+        return _link(db.execute("SELECT l.*, u.username AS owner FROM test_links l JOIN users u ON u.id = l.owner_id "
+                                "WHERE l.code = ?", ((code or "").strip().lower(),)).fetchone())
+
+
+def set_test_link_open(user_id, link_id, on):
+    with _connect() as db:
+        db.execute("UPDATE test_links SET open = ? WHERE id = ? AND owner_id = ?", (int(bool(on)), link_id, user_id))
+
+
+def add_test_response(link_id, name, picks, q):
+    """Keep one person's answers. False when the link is closed, full or gone."""
+    with _connect() as db:
+        row = db.execute("SELECT open FROM test_links WHERE id = ?", (link_id,)).fetchone()
+        if not row or not row["open"] or db.execute("SELECT COUNT(*) FROM test_responses WHERE link_id = ?",
+                                                    (link_id,)).fetchone()[0] >= MAX_RESPONSES:
+            return False
+        db.execute("INSERT INTO test_responses (link_id, name, picks, q, created) VALUES (?, ?, ?, ?, ?)",
+                   (link_id, " ".join((name or "").split())[:60], json.dumps(picks), json.dumps(q), time.time()))
+    return True
+
+
+def test_responses(user_id, link_id):
+    """The answers sent to one of your links, oldest first ([] if it isn't yours)."""
+    with _connect() as db:
+        rows = db.execute("SELECT r.* FROM test_responses r JOIN test_links l ON l.id = r.link_id "
+                          "WHERE r.link_id = ? AND l.owner_id = ? ORDER BY r.created, r.id", (link_id, user_id)).fetchall()
+    return [{**dict(r), "picks": json.loads(r["picks"]), "q": json.loads(r["q"])} for r in rows]
+
+
+def delete_test_response(user_id, link_id, response_id):
+    with _connect() as db:
+        db.execute("DELETE FROM test_responses WHERE id = ? AND link_id IN "
+                   "(SELECT id FROM test_links WHERE id = ? AND owner_id = ?)", (response_id, link_id, user_id))
+
+
+def delete_test_link(user_id, link_id):
+    """The link and every answer sent to it."""
+    with _connect() as db:
+        if db.execute("SELECT 1 FROM test_links WHERE id = ? AND owner_id = ?", (link_id, user_id)).fetchone():
+            db.execute("DELETE FROM test_responses WHERE link_id = ?", (link_id,))
+            db.execute("DELETE FROM test_links WHERE id = ?", (link_id,))
+
+
 # ---------------------------------------------------------------- impact, counted without anyone in it
 SMALL = 10  # counts under this are shown as "fewer than 10", so no one can be picked out
 
@@ -638,13 +729,19 @@ def export(user_id):
             "recordings": [{k: v for k, v in r.items() if k != "user_id"} for r in recordings(user_id)],
             "groups": [{"name": g["name"], "facilitator": g["owner_id"] == user_id} for g in my_groups(user_id)],
             "community_posts": [{k: x[k] for k in ("title", "body", "job_id", "created")} for x in posts(user_id=user_id)],
-            "community_comments": my_comments(user_id)}
+            "community_comments": my_comments(user_id),
+            "tag_test_links": [{"label": l["label"], "made": l["created"], "open": l["open"], "test": l["steps"],
+                                "responses": [{k: r[k] for k in ("name", "picks", "q", "created")}
+                                              for r in test_responses(user_id, l["id"])]}
+                               for l in test_links(user_id)]}
 
 
 def delete_account(user_id):
     """Remove the user and every row about them. Returns the job ids whose files the app must delete."""
     for g in my_groups(user_id):  # the groups they run close; the ones they joined lose them
         leave_group(user_id, g["id"])
+    for l in test_links(user_id):  # their test links, with the answers people sent to them
+        delete_test_link(user_id, l["id"])
     with _connect() as db:
         jobs = [r["job_id"] for r in db.execute("SELECT job_id FROM saved WHERE user_id = ?", (user_id,))]
         _delete_posts(db, "user_id = ?", (user_id,))  # their posts, with everyone's comments on them

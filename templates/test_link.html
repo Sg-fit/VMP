@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block title %}{{ link.label }} · Tag test · Music Inspiration Analyzer{% endblock %}
+{% block head %}
+<style>
+  .gwrap { max-width: 860px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin: 12px 0; }
+  .card h2 { font-size: 1.05rem; font-weight: 600; margin: 0 0 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input.text, textarea.text { font: inherit; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius);
+               background: var(--bg); color: var(--ink); min-height: 44px; flex: 1 1 260px; width: 100%; }
+  .btn { min-height: 44px; }
+  .tw { overflow-x: auto; }
+  table.ans { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  table.ans th, table.ans td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  table.ans th { font-weight: 600; color: var(--muted); font-size: .8rem; }
+  .meter { display: inline-block; width: 90px; height: 8px; background: var(--line); border-radius: 4px; vertical-align: middle; }
+  .meter i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: .85rem; }
+  .chip b { font-weight: 700; }
+  .person { border-top: 1px solid var(--line); padding: 12px 0; }
+  .person h3 { font-size: 1rem; margin: 0 0 4px; }
+  .person p { margin: 4px 0; font-size: .9rem; }
+  form.inline { display: inline; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="gwrap">
+  <p class="eyebrow"><a href="{{ url_for('test_links_page') }}">Send the tag test</a> · {{ 'open' if link.open else 'closed' }}</p>
+  <h1>{{ link.label }}</h1>
+
+  <div class="card">
+    <h2>The link</h2>
+    {% set path = url_for('sent_test', code=link.code) %}
+    <div class="row">
+      <input class="text" id="url" readonly value="{{ path }}" data-path="{{ path }}" aria-label="The link to send">
+      <button class="btn primary" type="button" data-copy="url">Copy link</button>
+    </div>
+    <p class="muted small" style="margin:12px 0 4px">A message you could send with it, to change as you like:</p>
+    <textarea class="text" id="msg" rows="4" aria-label="A message to send with the link">Could you help me with something? It's a short listening test, about 5 minutes: you hear {{ link.steps|length - 1 }} short clips (one of them twice) and pick the words that fit each one, then answer a few questions. No account needed, and at the end you get music picked from your answers.
+{{ path }}</textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="btn secondary" type="button" data-copy="msg">Copy message</button>
+      <a class="btn secondary" href="{{ path }}" target="_blank" rel="noopener">Try it yourself</a>
+    </div>
+    <p class="muted small" style="margin:10px 0 0">Anyone with the link can answer, so send it to the people you mean.
+      {{ link.steps|length - 1 }} clips ({{ 'open-licence music' if link.source == 'pool' else 'generated examples' }}),
+      then the first again, to see how steady people's picks are.</p>
+  </div>
+
+  <div class="row" style="margin:6px 0 18px">
+    {% if responses %}<a class="btn secondary" href="{{ url_for('test_link_csv', link_id=link.id) }}">Download the answers (.csv)</a>{% endif %}
+    <form method="post" action="{{ url_for('test_link_open', link_id=link.id) }}" class="inline">
+      <input type="hidden" name="on" value="{{ '0' if link.open else '1' }}">
+      <button class="btn secondary" type="submit">{{ 'Close: stop taking answers' if link.open else 'Reopen' }}</button></form>
+    <form method="post" action="{{ url_for('test_link_delete', link_id=link.id) }}" class="inline"
+          onsubmit="return confirm('Delete this link and all {{ responses|length }} answers sent to it? This can\'t be undone.')">
+      <button class="btn secondary" type="submit">Delete the link</button></form>
+  </div>
+
+  {% if not responses %}
+  <p class="muted">No answers yet. They show up here as soon as someone finishes the test.</p>
+  {% else %}
+  <h2>Everyone together</h2>
+  <p class="muted">{{ responses|length }} answer{{ 's' if responses|length != 1 }}{% if view.people != responses|length %},
+    {{ view.people }} with words picked (the rest only answered the questions){% endif %}.
+    {% if view.consistency is not none %}On the repeated clip, people's picks overlapped {{ (view.consistency * 100)|round|int }}% on
+    average ({{ view.consistency_from }} {{ 'person' if view.consistency_from == 1 else 'people' }}).{% endif %}</p>
+
+  {% if view.words and view.people %}
+  <div class="tw"><table class="ans">
+    <thead><tr><th>Word</th><th>Kind</th><th>Score, all together</th><th>People who picked it</th></tr></thead>
+    <tbody>
+    {% for w in view.words if w.people %}
+      <tr><td><b>{{ w.word }}</b><br><span class="muted small">{{ words[w.word].meaning }}</span></td><td>{{ w.category }}</td>
+        <td><span class="meter"><i style="width: {{ (w.score * 100)|round|int }}%"></i></span> {{ (w.score * 100)|round|int }}%</td>
+        <td>{{ w.people }} of {{ view.people }}</td></tr>
+    {% endfor %}
+    </tbody></table></div>
+  <p class="muted small">A word's score is the points it got (3 for a first pick, 2 for second, 1 for third) over the
+    most it could have got in the clips that showed it, added up over everyone.</p>
+
+  <h2>Clip by clip</h2>
+  {% for c in view.clips %}
+  <div class="person">
+    <h3>Clip {{ loop.index }}: {{ c.clip.title }}{% if c.clip.artist %} <span class="muted small">by {{ c.clip.artist }}</span>{% endif %}</h3>
+    {% if c.answered %}
+    <p class="muted">{{ c.answered }} answered{% if c.answered > 1 %} · {% if c.agree is not none %}{{ (c.agree * 100)|round|int }}% picked
+      “{{ c.words[0][0] }}”{% else %}no word stands out yet{% endif %}{% endif %}</p>
+    <div class="chips">{% for w, n in c.words %}<span class="chip"><b>{{ w }}</b> {{ n }}</span>{% endfor %}</div>
+    {% else %}<p class="muted">Nobody picked words for this one.</p>{% endif %}
+  </div>
+  {% endfor %}
+  {% endif %}
+
+  <h2 style="margin-top:24px">Each person</h2>
+  {% for r in responses %}
+  <div class="person">
+    <h3>{{ r.name or 'Someone, no name given' }} <span class="muted small">{{ r.created|datetime }}</span></h3>
+    {% set liked = r.result.words|selectattr('picked')|list %}
+    {% if liked %}<p>Their words: {% for w in liked[:6] %}<b>{{ w.word }}</b>{{ ', ' if not loop.last }}{% endfor %}{% if r.result.consistency is not none %}
+      <span class="muted">· repeat overlap {{ (r.result.consistency * 100)|round|int }}%</span>{% endif %}</p>
+    <p class="muted small">{% for p in r.picks %}{% if p %}Clip {{ loop.index }}: {{ p|join(' > ') }}{{ ' · ' if not loop.last }}{% endif %}{% endfor %}</p>
+    {% else %}<p class="muted">No words picked.</p>{% endif %}
+    {% set q = r.q %}
+    {% if q.styles %}<p>Styles they like: {{ q.styles }}</p>{% endif %}
+    {% if q.favourites %}<p>Favourite musicians: {{ q.favourites|join(', ') }}</p>{% endif %}
+    {% if q.instrument or q.roles %}<p>Plays: {{ q.instrument or '—' }}{% if q.roles %} · {% for x in q.roles %}{{ roles.get(x, x) }}{{ ', ' if not loop.last }}{% endfor %}{% endif %}</p>{% endif %}
+    {% if q.platforms %}<p>Finds music on: {{ q.platforms|join(', ') }}</p>{% endif %}
+    {% if q.playlist %}<p>Reference playlist: <a href="{{ q.playlist }}" target="_blank" rel="noopener nofollow">{{ q.playlist|truncate(60) }}</a></p>{% endif %}
+    <p class="muted small">Wants: {{ wants.get(q.want, '') }}</p>
+    <form method="post" action="{{ url_for('test_response_delete', link_id=link.id, response_id=r.id) }}" class="inline"
+          onsubmit="return confirm('Delete these answers? This can\'t be undone.')">
+      <button class="btn secondary" type="submit" style="min-height:36px">Delete these answers</button></form>
+  </div>
+  {% endfor %}
+  {% if responses|length >= max_responses %}<div class="notice">This link has {{ max_responses }} answers, the most one
+    link keeps. Make another link for more.</div>{% endif %}
+  {% endif %}
+</div>
+<script>
+  (function () {
+    const url = document.getElementById('url'), msg = document.getElementById('msg');
+    const full = location.origin + url.dataset.path;  // the address as you reached this site
+    url.value = full;
+    msg.value = msg.value.replace(url.dataset.path, full);
+    document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
+      const el = document.getElementById(b.dataset.copy);
+      try { await navigator.clipboard.writeText(el.value); } catch (e) { el.select(); document.execCommand('copy'); }
+      const was = b.textContent; b.textContent = 'Copied'; setTimeout(() => { b.textContent = was; }, 1500);
+    }));
+  })();
+</script>
+{% endblock %}

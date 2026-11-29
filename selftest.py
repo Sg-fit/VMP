@@ -2980,6 +2980,42 @@ def tastetest_checks(tmp):
           and {w["tag"] for w in taste["tags"]} <= tagged and data["taste"]["source"] == "generated"
           and T.WORDS[result["words"][0]["word"]][1] in report, f"{sorted(tagged)}")
 
+    # sent to other people: one fixed test, everyone's answers side by side (the same scoring, added up over people)
+    steps = [{"clip": {"id": "a", "title": "A", "src": "/x"}, "words": ["calm", "dark", "warm", "blues"]},
+             {"clip": {"id": "b", "title": "B"}, "words": ["calm", "energetic", "warm", "jazz"]},
+             {"clip": {"id": "a", "title": "A", "src": "/x"}, "words": ["dark", "calm", "warm", "blues"], "repeat": True}]
+    p1 = [["calm", "warm", "dark"], ["warm"], ["calm", "warm"]]
+    p2 = [["dark"], ["calm", "jazz"], ["dark"]]
+    nobody = [[], [], []]
+    v = T.compare(steps, [p1, p2, nobody])
+    vw = {w["word"]: w for w in v["words"]}
+    # by hand: calm (6+3)/(9+9); warm (7+0)/18; dark (1+6)/(6+6); jazz (0+2)/(3+3), exact to the 3rd decimal
+    check("tagtest", "a sent test, everyone together: each word's points over its possible points, added up over "
+          "people; how many people picked it; per clip, the share who picked the leading word, and no claim of agreement on a "
+          "tie (NEGATIVE); the mean repeat overlap",
+          vw["calm"]["score"] == 0.5 and vw["warm"]["score"] == round(7 / 18, 3)
+          and vw["dark"]["score"] == round(7 / 12, 3) and vw["jazz"]["score"] == round(1 / 3, 3)
+          and (vw["calm"]["people"], vw["warm"]["people"], vw["dark"]["people"], vw["jazz"]["people"]) == (2, 1, 2, 1)
+          and v["clips"][0]["words"][0] == ("dark", 2) and v["clips"][0]["agree"] == 1.0
+          and v["clips"][1]["words"][0] == ("calm", 1) and v["clips"][1]["agree"] is None and len(v["clips"]) == 2
+          and abs(v["consistency"] - (round(2 / 3, 2) + 1.0) / 2) < 0.006 and v["consistency_from"] == 2,
+          str([(w["word"], w["score"], w["people"]) for w in v["words"][:4]]))
+    one = {w["word"]: w["score"] for w in T.compare(steps, [p1])["words"]}
+    check("tagtest", "a sent test: someone who picked no words changes nothing and isn't counted (NEGATIVE); one "
+          "person alone scores exactly as their own result does",
+          v["people"] == 2 and v["words"] == T.compare(steps, [p1, p2])["words"]
+          and one == {w["word"]: w["score"] for w in T.score(steps, p1)["words"]}
+          and T.compare(steps, [nobody])["people"] == 0 and T.compare(steps, [])["consistency"] is None)
+    fz = T.frozen(steps)
+    rows = T.csv_rows(fz, [{"name": "Robin", "created": 0, "picks": p1 + [["junk"]],
+                             "q": T.clean_questionnaire(Form(favourites="Bonobo", roles=["play"], want="new"))}])
+    check("tagtest", "a sent test is kept by what each clip is, not where it plays from; the spreadsheet has one row "
+          "per person, their picks in order, the questions' answers, and no words a clip didn't show (NEGATIVE)",
+          all("src" not in s["clip"] for s in fz) and fz[2].get("repeat") and fz[0]["words"] == steps[0]["words"]
+          and len(rows) == 2 and len(rows[0]) == len(rows[1]) and rows[1][0] == "Robin"
+          and rows[1][2:5] == ["calm > warm > dark", "warm", "calm > warm"] and "Bonobo" in rows[1]
+          and "Something new for me" in rows[1] and "junk" not in " ".join(map(str, rows[1])), str(rows[1]))
+
 
 def learn_checks(tmp):
     """The educational view and the theory library: each lesson comes from a pattern the analysis really found (known
@@ -3146,6 +3182,45 @@ def community_web_checks(base, files):
           and (tdata.get("taste") or {}).get("test", {}).get("answered") == 1
           and empty.status_code == 302 and "empty=1" in empty.headers.get("Location", ""),
           f"{len(words)} words, clip {got_clip.status_code if got_clip else None}, bad {bad}, job {tjob[:8]}")
+
+    # The tag test sent to other people: a link with one fixed test; people without an account answer it; only the
+    # link's owner sees the answers; a closed link takes no more
+    made = gus.post(base + "/find/test/links", data={"label": "How do you hear these?", "source": "generated"},
+                    allow_redirects=False, timeout=60)
+    lpath = made.headers.get("Location", "")
+    lpage = gus.get(base + lpath, timeout=10).text if lpath else ""
+    code = (re.search(r'/t/([0-9a-f]+)', lpage) or [None, ""])[1]
+    t1, t2 = anon.get(f"{base}/t/{code}", timeout=60), requests.get(f"{base}/t/{code}", timeout=60)
+    w1 = re.findall(r'data-word="([^"]+)"', t1.text)
+    same_deck = w1 == re.findall(r'data-word="([^"]+)"', t2.text) and len(w1) == 8 * 7
+    ans = anon.post(base + "/find/test", data={"link": code, "source": "own", "seed": "ignored", "name": "Robin",
+                                                "answers": json.dumps([[w1[0], w1[1]]]), "favourites": "Bonobo",
+                                                "want": "more"}, allow_redirects=False, timeout=30)
+    rjob = ans.headers.get("Location", "").rsplit("/", 1)[-1]
+    after = gus.get(base + lpath, timeout=10).text
+    csv_text = gus.get(base + lpath + ".csv", timeout=10).text
+    nosy = [hal.get(base + lpath, timeout=10).status_code, hal.get(base + lpath + ".csv", timeout=10).status_code]
+    gus.post(base + lpath + "/open", data={"on": "0"}, timeout=10)
+    shut = anon.get(f"{base}/t/{code}", timeout=10)
+    late = anon.post(base + "/find/test", data={"link": code, "name": "Late", "answers": json.dumps([[w1[0]]])},
+                     allow_redirects=False, timeout=10)
+    after_close = gus.get(base + lpath, timeout=10).text
+    t0 = time.time()
+    while rjob and time.time() - t0 < 120 and anon.get(f"{base}/jobs/{rjob}/status", timeout=10).json()["state"] not in ("done", "error"):
+        time.sleep(1)
+    rstatus = anon.get(f"{base}/jobs/{rjob}", timeout=10).text if rjob else ""
+    check("community", "a sent tag test: the owner makes a link; everyone who opens it gets the same clips and words, "
+          "no account needed, and is told where their answers go; the owner sees each person's answers, everyone "
+          "together, and a spreadsheet; no one else can open them, an unknown code is a 404, and a closed link takes "
+          "no more answers (NEGATIVE)",
+          made.status_code == 302 and code and t1.ok and same_deck and "gus sent you this test" in t1.text
+          and 'name="link"' in t1.text and "Send this test" not in t1.text
+          and ans.status_code == 302 and rjob and "Robin" in after and "Everyone together" in after
+          and w1[0] in after and "Bonobo" in after and "Robin" in csv_text and f"{w1[0]} > {w1[1]}" in csv_text
+          and nosy == [404, 404] and anon.get(f"{base}/t/0000deadbeef", timeout=10).status_code == 404
+          and shut.status_code == 410 and "closed" in shut.text and late.status_code == 302 and "Late" not in after_close
+          and "your answers went to gus" in rstatus,
+          f"code {code!r}, deck same {same_deck}, nosy {nosy}, closed {shut.status_code}")
 
     # Show or hide parts: the panel offers every part the page has (every tab, every marked part) and nothing it
     # hasn't; the parts at the top of a track keep their text; the choice is kept per account, checked, and private

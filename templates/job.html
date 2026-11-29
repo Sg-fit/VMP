@@ -330,6 +330,8 @@
     <p class="eyebrow">Find music like this</p>
     <h1>Your tags</h1>
     <div class="muted">{% if s.list_name %}{{ s.list_name }} · {% endif %}{% if s.songs_count %}{{ s.songs_count }} song{{ 's' if s.songs_count != 1 }}{% if s.files %}, {{ s.files|length }} listened to{% endif %}{% elif s.description %}from your description: “{{ s.description }}”{% elif s.taste %}from your tag test{% else %}0 songs{% endif %}{% if not saved %} · these results are temporary, so save or download anything you want to keep{% endif %}</div>
+    {% if s.sent_to %}<div class="notice">Thanks: your answers went to {{ s.sent_to }}, who sent you the test. Below is the
+      music we found with your words, yours to keep{{ '' if saved else ' for a while' }}.</div>{% endif %}
     <div class="toolbar">
       <a class="btn secondary" href="{{ url_for('job_file', job_id=job_id, name='tags_report.md') }}"
          title="The tags and search links as a text file.">Tags (.md)</a>

@@ -1315,6 +1315,15 @@ def _test_clips(source, u):
             for cid, what in tastetest.GENERATED]
 
 
+def _sent_steps(link):
+    """A sent test's frozen deck, with where each clip plays from (only shared clips: never anyone's recordings)."""
+    def src(clip):
+        if link["source"] == "pool":
+            return url_for("test_clip", kind="pool", name=clip.get("file", ""))
+        return url_for("test_clip", kind="generated", name=clip["id"] + ".wav")
+    return [{**s, "clip": {**s["clip"], "src": src(s["clip"])}} for s in link["steps"]]
+
+
 @app.get("/find/test")
 def find_test():
     """The tag test: pick the words that fit each clip best, in order, then a few questions. Clips: your own
@@ -1348,15 +1357,45 @@ def test_clip(kind, name):
     return send_file(path, mimetype=mime, conditional=True, max_age=86400)
 
 
+def _test_words():
+    import tastetest
+    return {w: {"category": v[0], "meaning": v[1]} for w, v in tastetest.WORDS.items()}
+
+
+@app.get("/t/<code>")
+def sent_test(code):
+    """A tag test someone sent you: the same clips for everyone they sent it to. No account needed."""
+    import tastetest
+    link = accounts.test_link_by_code(code)
+    if not link:
+        abort(404)
+    if not link["open"]:
+        return render_template("find_test.html", closed=True, link=link, steps=[], available={}, words={},
+                               picks=tastetest.PICKS, roles={}, platforms={}, wants={}), 410
+    return render_template("find_test.html", steps=_sent_steps(link), source=link["source"], seed="", link=link,
+                           available={}, words=_test_words(), picks=tastetest.PICKS, roles=tastetest.ROLES,
+                           platforms=tastetest.PLATFORMS, wants=tastetest.WANTS)
+
+
 @app.post("/find/test")
 def find_test_done():
-    """The test's answers and the questionnaire -> a Find music job, searched with your own words."""
+    """The test's answers and the questionnaire -> a Find music job, searched with your own words. From a sent
+    test (a link's code in the form), the answers are also kept for the person who sent it."""
     import tastetest
     u = current_user()
-    source = request.form.get("source")
-    if source not in ("own", "pool", "generated"):
-        abort(400)
-    steps = tastetest.deck(source, _test_clips(source, u), (request.form.get("seed") or "")[:40])
+    link = None
+    if request.form.get("link"):
+        link = accounts.test_link_by_code(request.form["link"])
+        if not link:
+            abort(404)
+        if not link["open"]:
+            return redirect(url_for("sent_test", code=link["code"]))
+        source, steps = link["source"], link["steps"]
+    else:
+        source = request.form.get("source")
+        if source not in ("own", "pool", "generated"):
+            abort(400)
+        steps = tastetest.deck(source, _test_clips(source, u), (request.form.get("seed") or "")[:40])
     try:
         answers = json.loads(request.form.get("answers") or "[]")
     except ValueError:
@@ -1367,7 +1406,16 @@ def find_test_done():
         q["playlist"] = ""
     result = tastetest.score(steps, picks)
     if not result["answered"] and not (q["favourites"] or q["styles"] or q["playlist"]):
+        if link:
+            return redirect(url_for("sent_test", code=link["code"], empty=1))
         return redirect(url_for("find_test", source=source, empty=1))
+    if link:
+        sent = accounts.add_test_response(link["id"], request.form.get("name"), picks, q)
+        if not sent:  # closed or full while they were taking it
+            return redirect(url_for("sent_test", code=link["code"]))
+        if _too_many_uploads():  # their answers are in; only the music search has to wait
+            return render_template("find_test.html", thanks=True, link=link, steps=[], available={}, words={},
+                                   picks=tastetest.PICKS, roles={}, platforms={}, wants={})
     if _too_many_uploads():
         return form_page(f"You've started {UPLOADS_PER_HOUR} analyses in the last hour, which is our limit. "
                          "Give it a little while and try again.", 429)
@@ -1381,12 +1429,93 @@ def find_test_done():
     taste = {"test": result, "tags": tastetest.taste_tags(result, q["want"]), "q": q, "source": source}
     ahead = job_queue.qsize()
     write_status(d, state="queued", mode="tags", files=[], visitor=_browser_id(create=True), playlist=q["playlist"],
-                 songs="", description="", taste=taste, created=time.time(),
+                 songs="", description="", taste=taste, created=time.time(), sent_to=link["owner"] if link else "",
                  message=f"You're in line, with {ahead} ahead of you…" if ahead else "Starting…")
     if u:
         accounts.save_job(u["id"], job_id, _job_title(d))
     job_queue.put(job_id)
     return redirect(url_for("job", job_id=job_id))
+
+
+# ---------------------------------------------------------------- the tag test, sent to other people
+@app.get("/find/test/links")
+def test_links_page():
+    """Your sent tests: make a link anyone can take, and read what came back."""
+    u = _require_user()
+    available = {s: bool(_test_clips(s, None)) for s in ("pool", "generated")}
+    return render_template("test_links.html", links=accounts.test_links(u["id"]), available=available,
+                           error=request.args.get("error"), max_links=accounts.MAX_TEST_LINKS)
+
+
+@app.post("/find/test/links")
+def test_link_new():
+    import tastetest
+    u = _require_user()
+    source = request.form.get("source")
+    clips = _test_clips(source, None) if source in ("pool", "generated") else []
+    if not clips:
+        return redirect(url_for("test_links_page", error="Those clips aren't available on this server."))
+    steps = tastetest.frozen(tastetest.deck(source, clips, uuid.uuid4().hex[:12]))
+    lid = accounts.create_test_link(u["id"], request.form.get("label"), source, steps)
+    if not lid:
+        return redirect(url_for("test_links_page", error=f"You have {accounts.MAX_TEST_LINKS} links, which is the "
+                                "limit. Delete one you've finished with."))
+    return redirect(url_for("test_link_page", link_id=lid))
+
+
+def _my_link(link_id):
+    u = _require_user()
+    link = accounts.test_link(u["id"], link_id)
+    if not link:
+        abort(404)
+    return u, link
+
+
+@app.get("/find/test/links/<int:link_id>")
+def test_link_page(link_id):
+    """One sent test: its link, everyone's answers side by side, and each person's own."""
+    import tastetest
+    u, link = _my_link(link_id)
+    responses = accounts.test_responses(u["id"], link_id)
+    for r in responses:
+        r["picks"] = tastetest.clean_answers(link["steps"], r["picks"])
+        r["result"] = tastetest.score(link["steps"], r["picks"])
+    view = tastetest.compare(link["steps"], [r["picks"] for r in responses])
+    return render_template("test_link.html", link=link, responses=responses, view=view, words=_test_words(),
+                           roles=tastetest.ROLES, wants=tastetest.WANTS, max_responses=accounts.MAX_RESPONSES)
+
+
+@app.get("/find/test/links/<int:link_id>.csv")
+def test_link_csv(link_id):
+    import csv
+    import tastetest
+    u, link = _my_link(link_id)
+    buf = io.StringIO()
+    csv.writer(buf).writerows(tastetest.csv_rows(link["steps"], accounts.test_responses(u["id"], link_id)))
+    name = re.sub(r"[^\w\-]+", "_", link["label"])[:40] or "tag-test"
+    return Response("﻿" + buf.getvalue(), mimetype="text/csv",  # the mark makes Excel read it as UTF-8
+                    headers={"Content-Disposition": f'attachment; filename="{name}-answers.csv"'})
+
+
+@app.post("/find/test/links/<int:link_id>/open")
+def test_link_open(link_id):
+    u, link = _my_link(link_id)
+    accounts.set_test_link_open(u["id"], link_id, request.form.get("on") == "1")
+    return redirect(url_for("test_link_page", link_id=link_id))
+
+
+@app.post("/find/test/links/<int:link_id>/delete")
+def test_link_delete(link_id):
+    u, link = _my_link(link_id)
+    accounts.delete_test_link(u["id"], link_id)
+    return redirect(url_for("test_links_page"))
+
+
+@app.post("/find/test/links/<int:link_id>/responses/<int:response_id>/delete")
+def test_response_delete(link_id, response_id):
+    u, link = _my_link(link_id)
+    accounts.delete_test_response(u["id"], link_id, response_id)
+    return redirect(url_for("test_link_page", link_id=link_id))
 
 
 @app.post("/analyze")

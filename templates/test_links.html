@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Send the tag test · Music Inspiration Analyzer{% endblock %}
+{% block head %}
+<style>
+  .gwrap { max-width: 760px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin: 12px 0; }
+  .card h2 { font-size: 1.05rem; font-weight: 600; margin: 0 0 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input.text { font: inherit; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius);
+               background: var(--bg); color: var(--ink); min-height: 44px; flex: 1 1 220px; }
+  .btn { min-height: 44px; }
+  label.inline { display: inline-flex; gap: 6px; align-items: center; margin: 4px 14px 4px 0; min-height: 32px; }
+  ul.glist { list-style: none; padding: 0; margin: 0; }
+  ul.glist li { padding: 10px 0; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between;
+                gap: 12px; flex-wrap: wrap; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="gwrap">
+  <p class="eyebrow">Find music · Tag test</p>
+  <h1>Send the tag test</h1>
+  <p class="lede">Make a link and send it to anyone: they take the test without an account, and you see everyone's
+    answers side by side. Everyone with the same link hears the same clips with the same words, so their answers
+    compare. They also get the music we find with their words.</p>
+  {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+  {% if links %}
+  <ul class="glist">
+    {% for l in links %}
+    <li><a href="{{ url_for('test_link_page', link_id=l.id) }}"><b>{{ l.label }}</b></a>
+      <span class="muted small">{{ l.responses }} answer{{ 's' if l.responses != 1 }} · made {{ l.created|datetime(true) }}{{ '' if l.open else ' · closed' }}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <div class="card">
+    <h2>Make a link</h2>
+    <form method="post" action="{{ url_for('test_link_new') }}">
+      <div class="row">
+        <label for="label" class="muted small" style="flex-basis:100%">A name for the test. The people you send it
+          to see it.</label>
+        <input class="text" id="label" name="label" maxlength="80" placeholder="e.g. How do you hear these?" required>
+        <button class="btn primary" type="submit">Make the link</button>
+      </div>
+      <p class="muted small" style="margin:10px 0 4px">Clips</p>
+      {% set first = 'pool' if available.pool else 'generated' %}
+      {% if available.pool %}<label class="inline"><input type="radio" name="source" value="pool" {{ 'checked' if first == 'pool' }}> Open-licence music, credited</label>{% endif %}
+      <label class="inline"><input type="radio" name="source" value="generated" {{ 'checked' if first == 'generated' }}> Generated examples</label>
+      <p class="muted small" style="margin:6px 0 0">Sections of your own recordings aren't offered: they're private to
+        you, and a link can be passed on.</p>
+    </form>
+  </div>
+  <p class="muted small">You can have up to {{ max_links }} links. Only you see the answers; the people who take a test
+    don't see each other's. Close a link to stop new answers, or delete it to remove it with everything sent to it.</p>
+</div>
+{% endblock %}

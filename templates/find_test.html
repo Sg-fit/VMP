@@ -36,22 +36,35 @@
 {% endblock %}
 {% block content %}
 <div class="tt">
-  <p class="eyebrow">Find music · Tag test</p>
+  {% if closed or thanks %}
+  <p class="eyebrow">Tag test{% if link %} · from {{ link.owner }}{% endif %}</p>
+  {% if closed %}<h1>This test is closed</h1>
+  <p class="lede">{{ link.owner }} isn't taking answers to “{{ link.label }}” any more. Thanks for wanting to help.</p>
+  {% else %}<h1>Thanks, your answers are in</h1>
+  <p class="lede">They went to {{ link.owner }}, who sent you the test. We'd also search for music with your words,
+    but there have been too many searches from here in the last hour. Take the test again later to get that part.</p>{% endif %}
+  <p><a class="btn secondary" href="{{ url_for('find_test') }}">Take the tag test for yourself →</a></p>
+  {% else %}
+  <p class="eyebrow">{% if link %}Tag test · {{ link.label }}{% else %}Find music · Tag test{% endif %}</p>
   <h1>Describe what you hear. We'll find more of it.</h1>
+  {% if link %}<div class="notice">{{ link.owner }} sent you this test. The words you pick and what you answer at the
+    end go to them, with a name if you give one; nothing else about you does. No account needed. At the end you'll
+    see music we found with your words.</div>{% endif %}
   <p class="lede">Listen to {{ steps|length - 1 if steps else 0 }} short clips. For each one, tap the {{ picks }} words
     that fit it best, best first. Every word says what it means, so no jargon needed. Then a few quick questions, and
     we search with your words.</p>
-  <div class="src" aria-label="Which clips">
+  {% if not link %}<div class="src" aria-label="Which clips">
     <span class="muted">Clips:</span>
     {% for s, label in (("own", "Sections of your own recordings"), ("pool", "Open-licence music"), ("generated", "Generated examples")) %}
       {% if available[s] %}<a href="{{ url_for('find_test', source=s) }}" aria-current="{{ 'true' if s == source else 'false' }}">{{ label }}</a>{% endif %}
     {% endfor %}
     <a href="{{ url_for('find') }}">Or start from songs you already like →</a>
-  </div>
+    {% if user %}<a href="{{ url_for('test_links_page') }}">Send this test to other people →</a>{% endif %}
+  </div>{% endif %}
   {% if request.args.empty %}<div class="notice">Pick a word or two for at least one clip, or fill in a question at
     the end, so we have something to search with.</div>{% endif %}
   {% if source == 'generated' %}<p class="hint">These clips are made by our own synthesizer: simpler than real records,
-    but each has a clear character. {% if not available.own %}<a href="{{ url_for('recordings_page') if user else url_for('login', next=request.path) }}">Keep a recording</a>
+    but each has a clear character. {% if not available.own and not link %}<a href="{{ url_for('recordings_page') if user else url_for('login', next=request.path) }}">Keep a recording</a>
     and you can describe sections of your own music instead.{% endif %}</p>{% endif %}
   {% if source == 'own' %}<p class="hint">These are sections of your own recordings. Your answers stay with this
     result, private to you, like the rest of your library.</p>{% endif %}
@@ -61,6 +74,7 @@
 
   <form id="tt" method="post" action="{{ url_for('find_test_done') }}">
     <input type="hidden" name="source" value="{{ source }}">
+    {% if link %}<input type="hidden" name="link" value="{{ link.code }}">{% endif %}
     <input type="hidden" name="seed" value="{{ seed }}">
     <input type="hidden" name="answers" id="answers" value="[]">
     <div class="bar" aria-hidden="true"><i id="progress"></i></div>
@@ -89,6 +103,9 @@
     <section class="step q" data-step="{{ steps|length }}" {{ 'hidden' if steps }} aria-label="A few questions">
       <p class="count">Last step · all optional</p>
       <h2>A few questions</h2>
+      {% if link %}<fieldset><legend>Your name</legend>
+        <input class="text" name="name" maxlength="60" autocomplete="name" placeholder="Or a nickname, or leave it empty">
+        <p class="help">So {{ link.owner }} knows whose answers these are.</p></fieldset>{% endif %}
       <fieldset><legend>What styles do you like?</legend>
         <input class="text" name="styles" maxlength="300" placeholder="e.g. trip hop, bedroom pop, Delta blues">
         <p class="help">In your own words. They're searched alongside the test's words.</p></fieldset>
@@ -113,6 +130,7 @@
       </div>
     </section>
   </form>
+  {% endif %}
 </div>
 <script>
   (function () {
