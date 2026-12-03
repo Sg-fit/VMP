@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Practice · Music Inspiration Analyzer{% endblock %}
+{% block description %}Practise a written song with a coach that listens: right notes, timing, tuning, stops and hesitations, take after take.{% endblock %}
+{% block head %}
+<style>
+  .pwrap { max-width: 780px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); padding: 18px; margin: 14px 0; }
+  .card h2 { font-size: 1.05rem; font-weight: 600; margin: 0 0 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .field { display: block; margin: 10px 0; }
+  .field span { display: block; font-size: .85rem; color: var(--muted); margin-bottom: 4px; }
+  input.text, select { font: inherit; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius);
+                       background: var(--bg); color: var(--ink); min-height: 44px; width: 100%; }
+  input[type=file] { font: inherit; min-height: 44px; }
+  ul.slist { list-style: none; padding: 0; margin: 0; }
+  ul.slist li { padding: 12px 0; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between;
+                gap: 12px; flex-wrap: wrap; align-items: baseline; }
+  .how { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 18px 0 6px; }
+  .how div { border-top: 2px solid var(--accent); padding-top: 8px; font-size: .92rem; }
+  .how b { display: block; margin-bottom: 2px; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="pwrap">
+  <p class="eyebrow">Practice</p>
+  <h1>Practise a song with a coach that listens.</h1>
+  <p class="lede">Add the score you're learning. Play it to your microphone: the notes turn green, red or amber as you
+    go, and after each take you get what to work on next. The listening happens in your browser; nothing is
+    recorded or uploaded.</p>
+  <div class="how">
+    <div><b>Right notes</b>Each note and chord against the score, missed and extra notes too.</div>
+    <div><b>Timing and tuning</b>Early or late against the click or your own pulse; notes out of tune.</div>
+    <div><b>Fluency</b>Stops, restarts, hesitations and where the tempo slips, take after take.</div>
+  </div>
+  {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+
+  {% if scores %}
+  <h2>Your scores</h2>
+  <ul class="slist">
+    {% for s in scores %}
+    <li><a href="{{ url_for('practice_score_page', sid=s.id) }}"><b>{{ s.title }}</b></a>
+      <span class="muted small">{{ s.takes }} take{{ 's' if s.takes != 1 }}{% if s.last_take %} · last {{ s.last_take|datetime(true) }}{% endif %}
+        · {{ {'midi': 'from MIDI', 'analysis': 'from an analysis'}.get(s.source, 'MusicXML') }}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  <div class="card">
+    <h2>Add a score</h2>
+    <form method="post" action="{{ url_for('practice_add') }}" enctype="multipart/form-data">
+      <label class="field"><span>MusicXML or MIDI file</span>
+        <input type="file" name="score" accept=".musicxml,.xml,.mxl,.mid,.midi"></label>
+      {% if sheets %}
+      <label class="field"><span>Or sheet music from one of your analyses</span>
+        <select name="sheet"><option value="">Choose one…</option>
+          {% for sh in sheets %}<option value="{{ sh.job }}/{{ sh.file }}">{{ sh.label }}</option>{% endfor %}</select></label>
+      {% endif %}
+      <label class="field"><span>Name (optional)</span>
+        <input class="text" name="title" maxlength="100" placeholder="The score's own title if you leave this empty"></label>
+      <button class="btn primary" type="submit">Add and practise →</button>
+    </form>
+    <p class="muted small" style="margin:12px 0 0">From MuseScore, Sibelius, Finale, Dorico or Noteflight: File → Export
+      → MusicXML. A PDF or a photo of sheet music: open it in MuseScore (it can read PDFs) and export MusicXML from
+      there; reading them here directly is coming.</p>
+  </div>
+  <p class="muted small">{% if not user %}Without an account your scores stay in this browser for {{ keep_days }} days
+    after you last practise. <a href="{{ url_for('login', next=request.path) }}">Sign in</a> to keep them and your
+    progress.{% else %}Up to {{ max_scores }} scores. Each take keeps its report, never the sound.{% endif %}</p>
+</div>
+{% endblock %}

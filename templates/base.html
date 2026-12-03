@@ -1,11 +1,19 @@
 <!doctype html>
 <html lang="en" data-look="pro">
 <head>
-  <script>try { if (localStorage.getItem('look') === 'studio') document.documentElement.dataset.look = 'studio';
+  <script>document.documentElement.classList.add('js');
+    try { if (localStorage.getItem('look') === 'studio') document.documentElement.dataset.look = 'studio';
     if (localStorage.getItem('text') === 'large') document.documentElement.dataset.text = 'large'; } catch (e) {}</script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Music Inspiration Analyzer{% endblock %}</title>
+  {% set page_desc %}{% block description %}Hear what your favourite songs do differently: key, chords, structure and groove from your own tracks, side by side with the songs you love, and ideas for what to try next.{% endblock %}{% endset %}
+  <meta name="description" content="{{ page_desc|trim }}">
+  <meta property="og:site_name" content="Music Inspiration Analyzer">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="{{ self.title()|trim }}">
+  <meta property="og:description" content="{{ page_desc|trim }}">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'><rect width='20' height='20' rx='4' fill='%231f3a5f'/><g fill='%23ffffff'><rect x='3' y='9' width='2' height='8'/><rect x='6.5' y='4' width='2' height='13'/><rect x='10' y='7' width='2' height='10'/><rect x='13.5' y='11' width='2' height='6'/></g></svg>">
   <style>
     /* Style notes: docs/STYLE.md. Plain and professional: the system font, greys, one calm accent, light rules. */
@@ -222,8 +230,23 @@
       .btn, .bar nav a, button.hear, .listen label, .tabs .tab, nav.stabs a, .peek .tabs button { min-height: 44px; }
       .bar nav a, .tabs .tab, nav.stabs a { display: inline-flex; align-items: center; }
     }
-    @media (max-width: 640px) { .bar nav { overflow-x: auto; max-width: 70vw; scrollbar-width: none; }
-                                .bar nav a { flex: none; } }
+    /* the menu: on a narrow screen, one "Menu" button opens every link as a list (without JavaScript, the links
+       stay in a row you can swipe) */
+    .bar nav a[aria-current="page"] { color: var(--ink); font-weight: 600; }
+    .menu-btn { display: none; }
+    @media (max-width: 640px) { html:not(.js) .bar nav { overflow-x: auto; max-width: 70vw; scrollbar-width: none; }
+                                html:not(.js) .bar nav a { flex: none; } }
+    @media (max-width: 760px) {
+      html.js .bar-in { flex-wrap: wrap; }
+      html.js .menu-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px;
+                          font: inherit; font-size: .92rem; color: var(--ink); background: none; cursor: pointer;
+                          border: 1px solid var(--line); border-radius: var(--radius); }
+      html.js .menu-btn i { display: block; width: 14px; height: 2px; background: currentColor; box-shadow: 0 -5px 0 currentColor, 0 5px 0 currentColor; }
+      html.js .bar nav { display: none; }
+      html.js .bar.open nav { display: flex; flex-direction: column; align-items: stretch; gap: 0; flex-basis: 100%;
+                              padding: 6px 0 2px; border-top: 1px solid var(--line); }
+      html.js .bar.open nav a { min-height: 44px; display: flex; align-items: center; font-size: 1rem; }
+    }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
     }
@@ -244,21 +267,32 @@
     <button type="submit" name="view" value="learn" aria-pressed="{{ 'true' if view == 'learn' else 'false' }}"
             title="The patterns in your music, explained, with examples">Learn</button>
   </form>
-  <nav>
-    <a href="{{ url_for('index') }}">Analyse</a>
-    {% if user %}<a href="{{ url_for('recordings_page') }}">Recordings</a>{% else %}<a href="{{ url_for('recorder') }}">Record</a>{% endif %}
-    <a href="{{ url_for('style_page') }}">Your style</a>
-    <a href="{{ url_for('find') }}">Find music</a>
-    <a href="{{ url_for('theory') }}">Theory</a>
-    <a href="{{ url_for('community') }}">Community</a>
+  {% macro navlink(endpoint, label, cls='') %}<a href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}>{{ label }}</a>{% endmacro %}
+  <button type="button" class="menu-btn" aria-expanded="false" aria-controls="sitenav"><i aria-hidden="true"></i>Menu</button>
+  <nav id="sitenav" aria-label="Site">
+    {{ navlink('index', 'Analyse') }}
+    {% if user %}{{ navlink('recordings_page', 'Recordings') }}{% else %}{{ navlink('recorder', 'Record') }}{% endif %}
+    {{ navlink('style_page', 'Your style') }}
+    {{ navlink('find', 'Find music') }}
+    {{ navlink('practice_page', 'Practice') }}
+    {{ navlink('theory', 'Theory') }}
+    {{ navlink('community', 'Community') }}
     {% if user %}
-      <a href="{{ url_for('history') }}">Library</a>
-      <a href="{{ url_for('profile') }}" class="me">{{ user.username }}</a>
+      {{ navlink('history', 'Library') }}
+      {{ navlink('profile', user.username, 'me') }}
     {% else %}
       <a href="{{ url_for('login', next=request.path) }}">Sign in</a>
     {% endif %}
   </nav>
 </div></header>
+<script>
+  (function () {  // the narrow-screen menu: open and close, Esc closes and goes back to the button
+    const bar = document.querySelector('header.bar'), btn = bar.querySelector('.menu-btn');
+    const set = open => { bar.classList.toggle('open', open); btn.setAttribute('aria-expanded', String(open)); };
+    btn.addEventListener('click', () => set(!bar.classList.contains('open')));
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && bar.classList.contains('open')) { set(false); btn.focus(); } });
+  })();
+</script>
 <main id="main" tabindex="-1">
   {% block content %}{% endblock %}
 </main>

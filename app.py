@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import markdown
+from flask.sessions import SecureCookieSessionInterface
 from flask import (Flask, Response, abort, jsonify, redirect, render_template, request, send_file,
                    send_file, send_from_directory, session, url_for)
 from werkzeug.utils import secure_filename
@@ -84,6 +85,22 @@ def _secret_key():
 app.secret_key = _secret_key()
 app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_HTTPONLY=True,
                   PERMANENT_SESSION_LIFETIME=30 * 24 * 3600)
+
+
+def _https():
+    """Did this visit come over https? Directly, or through the proxy in front (Cloudflare and nginx say so in
+    X-Forwarded-Proto). Inside the server, the deploy's self-test talks plain http to the app."""
+    return request.is_secure or request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() == "https"
+
+
+class _SessionCookies(SecureCookieSessionInterface):
+    """The sign-in cookie is marked Secure whenever the visit is over https, so a browser never sends it over plain
+    http; on plain http (the self-test inside the server, a local run) it still works."""
+    def get_cookie_secure(self, app):
+        return _https()
+
+
+app.session_interface = _SessionCookies()
 accounts.init(DATA_DIR / "users.db")
 
 LLM, LLM_LABEL = ma.make_llm()
@@ -352,7 +369,7 @@ def intro_seen():
     if user:
         accounts.mark_intro_seen(user["id"])
     resp = Response(status=204)
-    resp.set_cookie(INTRO_COOKIE, "1", max_age=365 * 24 * 3600, samesite="Lax", httponly=True)
+    resp.set_cookie(INTRO_COOKIE, "1", max_age=365 * 24 * 3600, samesite="Lax", httponly=True, secure=_https())
     return resp
 
 
@@ -361,7 +378,7 @@ app.jinja_env.globals.update(charts=charts, camelot_names=ma.CAMELOT_NAMES, icon
 
 # unreleased music: community posts are for the site's members to read, not for search engines
 PRIVATE_PATHS = ("/jobs/", "/history", "/profile", "/memory", "/account", "/style", "/recordings", "/groups",
-                 "/community")
+                 "/community", "/t/", "/find/test/links", "/practice")  # /t/: a sent test is for the people it was sent to
 
 
 @app.after_request
@@ -371,7 +388,8 @@ def privacy_headers(resp):
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
-    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), interest-cohort=()")
+    # the microphone for this site only (recording, practice); never for anything it embeds
+    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=(), interest-cohort=()")
     if request.path.startswith(PRIVATE_PATHS):
         resp.headers["Cache-Control"] = "private, no-store"
         resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
@@ -1170,6 +1188,8 @@ def account_delete():
     for job_id in accounts.delete_account(u["id"]):
         if JOB_ID.match(job_id):
             purge_job(DATA_DIR / job_id)
+        elif job_id.startswith("practice/") and PRACTICE_ID.match(job_id[9:]):  # a practice score's files
+            shutil.rmtree(PRACTICE_DIR / job_id[9:], ignore_errors=True)
     shutil.rmtree(REC_DIR / str(u["id"]), ignore_errors=True)  # your kept recordings go with the account
     session.clear()
     return redirect(url_for("index", deleted="account"))
@@ -1309,17 +1329,19 @@ def _test_clips(source, u):
         recs = [r for r in accounts.recordings(u["id"]) if (REC_DIR / str(u["id"]) / r["file"]).is_file()]
         return [{**c, "src": url_for("recording_audio", rec_id=c["rec"]) + f"#t={c['start']},{c['end']}", "own": True}
                 for c in tastetest.own_clips(recs[:6])]
-    if source == "pool":
-        return [{**c, "src": url_for("test_clip", kind="pool", name=c["file"])} for c in tastetest.pool()]
-    return [{"id": cid, "title": what, "src": url_for("test_clip", kind="generated", name=cid + ".wav")}
-            for cid, what in tastetest.GENERATED]
+    generated = [{"id": cid, "title": what, "src": url_for("test_clip", kind="generated", name=cid + ".wav")}
+                 for cid, what in tastetest.GENERATED]
+    if source == "pool":  # real music first; generated examples only make up a pool too small for a whole test
+        real = [{**c, "src": url_for("test_clip", kind="pool", name=c["file"])} for c in tastetest.pool()]
+        return real + tastetest.top_up(real, generated) if real else []
+    return generated
 
 
 def _sent_steps(link):
     """A sent test's frozen deck, with where each clip plays from (only shared clips: never anyone's recordings)."""
     def src(clip):
-        if link["source"] == "pool":
-            return url_for("test_clip", kind="pool", name=clip.get("file", ""))
+        if clip.get("file"):  # from the pool (a generated example has no file of its own)
+            return url_for("test_clip", kind="pool", name=clip["file"])
         return url_for("test_clip", kind="generated", name=clip["id"] + ".wav")
     return [{**s, "clip": {**s["clip"], "src": src(s["clip"])}} for s in link["steps"]]
 
@@ -1516,6 +1538,146 @@ def test_response_delete(link_id, response_id):
     u, link = _my_link(link_id)
     accounts.delete_test_response(u["id"], link_id, response_id)
     return redirect(url_for("test_link_page", link_id=link_id))
+
+
+# ---------------------------------------------------------------- practice mode (practice.py)
+PRACTICE_DIR = DATA_DIR / "practice"
+PRACTICE_ID = re.compile(r"^[0-9a-f]{32}$")
+SCORE_EXTS = (".musicxml", ".xml", ".mxl", ".mid", ".midi")
+
+
+def _practice_owner(create=False):
+    """Whose scores: the account, or this browser (no account needed; a browser's scores are kept a week)."""
+    u = current_user()
+    if u:
+        return f"u{u['id']}"
+    b = _browser_id(create=create)
+    return f"b{b}" if b else None
+
+
+def _my_score(sid):
+    import practice
+    owner = _practice_owner()
+    sc = accounts.practice_score(owner, sid) if owner and PRACTICE_ID.match(sid) else None
+    if not sc:
+        abort(404)
+    try:
+        prepared = json.loads((PRACTICE_DIR / sid / "prepared.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        abort(404)
+    return owner, sc, prepared, practice
+
+
+def _clear_old_practice():
+    for owner, sid in accounts.old_browser_scores():
+        if accounts.delete_practice_score(owner, sid):
+            shutil.rmtree(PRACTICE_DIR / sid, ignore_errors=True)
+
+
+def _analysis_sheets(u):
+    """Sheet music the app made from your saved analyses (MusicXML), to practise from."""
+    out = []
+    for it in accounts.history(u["id"])[:100] if u else []:
+        for f in sorted((DATA_DIR / it["job_id"] / "output" / "sheets").glob("*.musicxml")):
+            out.append({"job": it["job_id"], "file": f.name, "label": f"{it['title']}: {f.stem.replace('_', ' ')}"})
+    return out[:60]
+
+
+@app.get("/practice")
+def practice_page():
+    """Practice a written song: your scores, and adding one."""
+    owner = _practice_owner()
+    return render_template("practice_list.html", scores=accounts.practice_scores(owner) if owner else [],
+                           sheets=_analysis_sheets(current_user()), error=request.args.get("error"),
+                           max_scores=accounts.MAX_PRACTICE_SCORES, keep_days=accounts.BROWSER_SCORE_DAYS)
+
+
+@app.post("/practice")
+def practice_add():
+    import practice
+    u = current_user()
+    owner = _practice_owner(create=True)
+    if accounts.practice_count(owner) >= accounts.MAX_PRACTICE_SCORES:
+        return redirect(url_for("practice_page", error=f"You have {accounts.MAX_PRACTICE_SCORES} scores, which is "
+                                "the limit. Delete one you've finished with."))
+    _clear_old_practice()
+    f = request.files.get("score")
+    try:
+        if f and f.filename:
+            if not f.filename.lower().endswith(SCORE_EXTS):
+                raise practice.ScoreError("Choose a MusicXML (.musicxml, .xml, .mxl) or MIDI (.mid) file. For a PDF or a "
+                                          "photo of sheet music, open it in MuseScore first and export MusicXML.")
+            data, name, source = f.read(practice.MAX_SCORE_BYTES + 1), f.filename, "midi" if f.filename.lower().endswith((".mid", ".midi")) else "musicxml"
+        elif request.form.get("sheet") and u:
+            job, _, fname = request.form["sheet"].partition("/")
+            if not (JOB_ID.match(job) and accounts.owner_of(job) == u["id"] and re.match(r"^[\w\-. ]+\.musicxml$", fname)):
+                abort(404)
+            path = DATA_DIR / job / "output" / "sheets" / fname
+            if not path.is_file():
+                abort(404)
+            data, name, source = path.read_bytes(), fname, "analysis"
+        else:
+            raise practice.ScoreError("Choose a score file first.")
+        xml = practice.to_musicxml(data, name)
+        prepared = practice.prepare(xml)
+    except practice.ScoreError as e:
+        return redirect(url_for("practice_page", error=str(e)))
+    sid = uuid.uuid4().hex
+    d = PRACTICE_DIR / sid
+    d.mkdir(parents=True)
+    (d / "score.musicxml").write_text(xml, encoding="utf-8")
+    (d / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
+    title = (request.form.get("title") or "").strip() or prepared["title"] or Path(name).stem.replace("_", " ")
+    accounts.add_practice_score(owner, sid, title, source)
+    return redirect(url_for("practice_score_page", sid=sid))
+
+
+@app.get("/practice/<sid>")
+def practice_score_page(sid):
+    """Practise one score: the music on screen, the microphone listening in this browser, a report after each take."""
+    owner, sc, prepared, practice = _my_score(sid)
+    history = accounts.takes(sid, limit=20)
+    return render_template("practice.html", sc=sc, prepared=prepared,
+                           events=[{k: e[k] for k in ("t", "bar", "ids", "pitches", "dur")} for e in prepared["events"]],
+                           history=history, last=history[0]["report"] if history else None,
+                           rules={"chord": practice.CHORD_MATCH, "timing": practice.TIMING_MS,
+                                  "tuning": practice.TUNING_CENTS})
+
+
+@app.post("/practice/<sid>/takes")
+def practice_take(sid):
+    """One take, as heard in the browser -> the report (and it's kept with the score's takes)."""
+    owner, sc, prepared, practice = _my_score(sid)
+    body = request.get_json(silent=True) or {}
+    played = body.get("played") if isinstance(body.get("played"), list) else []
+    clean = []
+    for p in played[:practice.MAX_PLAYED]:
+        if not isinstance(p, dict) or not isinstance(p.get("t"), (int, float)):
+            continue
+        pitch = p.get("pitch") if isinstance(p.get("pitch"), (int, float)) and 20 <= p["pitch"] <= 120 else None
+        pcs = [int(x) % 12 for x in (p.get("pcs") or [])[:12] if isinstance(x, (int, float))]
+        clean.append({"t": float(p["t"]), "pitch": pitch, "pcs": pcs})
+    if not clean:
+        return jsonify({"error": "We didn't hear any notes. Check the microphone level, then try again."}), 400
+    click = body.get("click") if isinstance(body.get("click"), dict) else None
+    if click and not (isinstance(click.get("start"), (int, float)) and isinstance(click.get("scale"), (int, float))
+                      and 0.2 <= click["scale"] <= 2):
+        click = None
+    scale = body.get("scale") if isinstance(body.get("scale"), (int, float)) and 0.2 <= body["scale"] <= 2 else 1.0
+    previous = [t["report"] for t in accounts.takes(sid, limit=5)]
+    report = practice.judge(prepared, clean, click=click, previous=previous)
+    settings = {"click": bool(click), "scale": round(scale, 2), "notes_heard": len(clean)}
+    keep = {k: v for k, v in report.items() if k != "marks"}
+    tid = accounts.add_take(sid, settings, keep)
+    return jsonify({"take": tid, "report": report})
+
+
+@app.post("/practice/<sid>/delete")
+def practice_delete(sid):
+    owner = _practice_owner()
+    if owner and PRACTICE_ID.match(sid) and accounts.delete_practice_score(owner, sid):
+        shutil.rmtree(PRACTICE_DIR / sid, ignore_errors=True)
+    return redirect(url_for("practice_page"))
 
 
 @app.post("/analyze")

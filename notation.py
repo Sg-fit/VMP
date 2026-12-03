@@ -260,6 +260,9 @@ def render_svg(musicxml):
     except ImportError:
         return []
     tk = verovio.toolkit()
+    import os  # its fonts: found by itself only on the thread that imported it (practice._fonts says more)
+    if os.path.isdir(os.path.join(os.path.dirname(verovio.__file__), "data")):
+        tk.setResourcePath(os.path.join(os.path.dirname(verovio.__file__), "data"))
     tk.setOptions({"pageWidth": 2100, "pageHeight": 2970, "scale": 40, "adjustPageHeight": True,
                    "footer": "none", "header": "auto", "breaks": "auto"})
     if not tk.loadData(musicxml):

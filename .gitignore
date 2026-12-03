@@ -37,3 +37,5 @@ my_facts.json
 # Style-model files (downloaded by tagger.py --download; CC BY-NC-SA, not ours to redistribute) and tag output
 models/
 tags/
+pool_sources/*
+!pool_sources/list.csv

@@ -164,6 +164,12 @@ def own_clips(recs, per_rec=2):
     return out
 
 
+def top_up(real, generated):
+    """Generated examples to add to real clips, only as many as a whole test still needs (none once the pool has
+    CLIPS clips or more): real music first, always."""
+    return list(generated)[:max(0, CLIPS - len(real))]
+
+
 # ---------------------------------------------------------------- the deck
 def deck(source, clips, seed):
     """The test: up to CLIPS clips, each with 8 words (3 mood, 3 sound, 2 style), then the first clip again.

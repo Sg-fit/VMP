@@ -2,7 +2,8 @@
 librosa>=0.10,<2
 numpy
 av>=11            # decodes m4a/aac (bundles ffmpeg)
-verovio>=4        # engraves the bass sheet music (MusicXML -> SVG)
+verovio>=4        # engraves sheet music (MusicXML -> SVG): the bass sheet, practice scores
+mido>=1.3         # reads MIDI files for practice mode
 onnxruntime>=1.17  # runs the style and instrument models (tagger.py)
 
 # Web app

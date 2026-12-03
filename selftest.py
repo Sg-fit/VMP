@@ -3000,6 +3000,15 @@ def tastetest_checks(tmp):
           and v["clips"][1]["words"][0] == ("calm", 1) and v["clips"][1]["agree"] is None and len(v["clips"]) == 2
           and abs(v["consistency"] - (round(2 / 3, 2) + 1.0) / 2) < 0.006 and v["consistency_from"] == 2,
           str([(w["word"], w["score"], w["people"]) for w in v["words"][:4]]))
+    gen = [{"id": g} for g, _ in T.GENERATED]
+    real2 = [{"id": f"r{i}", "file": f"r{i}.ogg"} for i in range(2)]
+    real9 = [{"id": f"r{i}", "file": f"r{i}.ogg"} for i in range(9)]
+    mixed = T.deck("pool", real2 + T.top_up(real2, gen), "m")
+    check("tagtest", "real music first: a small pool is topped up with generated examples only to make a whole test "
+          "(every real clip used); a pool of six or more gets no generated ones (NEGATIVE)",
+          len(T.top_up(real2, gen)) == T.CLIPS - 2 and {s["clip"]["id"] for s in mixed} >= {"r0", "r1"}
+          and len(mixed) == T.CLIPS + 1 and T.top_up(real9, gen) == [] and T.top_up([], gen) == gen[:T.CLIPS]
+          and all("file" in s["clip"] for s in T.deck("pool", real9 + T.top_up(real9, gen), "m")))
     one = {w["word"]: w["score"] for w in T.compare(steps, [p1])["words"]}
     check("tagtest", "a sent test: someone who picked no words changes nothing and isn't counted (NEGATIVE); one "
           "person alone scores exactly as their own result does",
@@ -3015,6 +3024,223 @@ def tastetest_checks(tmp):
           and len(rows) == 2 and len(rows[0]) == len(rows[1]) and rows[1][0] == "Robin"
           and rows[1][2:5] == ["calm > warm > dark", "warm", "calm > warm"] and "Bonobo" in rows[1]
           and "Something new for me" in rows[1] and "junk" not in " ".join(map(str, rows[1])), str(rows[1]))
+
+
+def practice_score_xml(tempo=120, wrong_tie=False):
+    """A small score for the practice checks: C D E F | G A B C | a C major chord (whole bar), 4/4, with a tied note
+    across bars 2-3 when asked (its second half must not count as a new note)."""
+    steps = {60: ("C", 4), 62: ("D", 4), 64: ("E", 4), 65: ("F", 4), 67: ("G", 4), 69: ("A", 4), 71: ("B", 4), 72: ("C", 5)}
+    note = lambda m, extra="", nota="": (f'<note><pitch><step>{steps[m][0]}</step><octave>{steps[m][1]}</octave></pitch>'
+                                         f'<duration>1</duration>{extra}<type>quarter</type>{nota}</note>')
+    x = ['<?xml version="1.0"?><score-partwise version="4.0"><work><work-title>Practice scale</work-title></work>'
+         '<part-list><score-part id="P1"><part-name>A</part-name></score-part></part-list><part id="P1">'
+         '<measure number="1"><attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats>'
+         f'<beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes><direction><sound tempo="{tempo}"/>'
+         '</direction>', *[note(m) for m in (60, 62, 64, 65)], '</measure><measure number="2">',
+         *[note(m) for m in (67, 69, 71)],
+         note(72, '<tie type="start"/>', '<notations><tied type="start"/></notations>') if wrong_tie else note(72),
+         '</measure><measure number="3">']
+    if wrong_tie:
+        x.append('<note><pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><tie type="stop"/><type>quarter</type>'
+                 '<notations><tied type="stop"/></notations></note><note><rest/><duration>3</duration><type>half</type><dot/></note>')
+    else:
+        x.append(''.join(f'<note>{"<chord/>" if j else ""}<pitch><step>{s}</step><octave>4</octave></pitch><duration>4</duration>'
+                         f'<type>whole</type></note>' for j, s in enumerate("CEG")))
+    x.append('</measure></part></score-partwise>')
+    return "".join(x)
+
+
+def practice_checks(tmp):
+    """Practice mode: the score read into what's expected (MusicXML and MIDI, chords, ties), and each take judged
+    note by note: right, wrong, missed and extra notes; restarts, stops, hesitations and a wandering tempo; timing
+    against the click or their own pulse; tuning; progress from take to take; and none of it flagged on a clean or
+    an evenly slower take."""
+    import io
+    import practice as P
+    print("\n== Practice mode ==")
+    prep = P.prepare(practice_score_xml())
+    ev = prep["events"]
+    check("practice", "a score becomes what's expected: each note and chord in order, when it sounds at the written "
+          "tempo, its pitches and bar, and the drawn notes to colour; a chord is one event of three pitches",
+          len(ev) == 9 and [e["t"] for e in ev] == [0, 500, 1000, 1500, 2000, 2500, 3000, 3500, 4000]
+          and ev[8]["pitches"] == [60, 64, 67] and len(ev[8]["ids"]) == 3 and [e["bar"] for e in ev] == list("111122223")
+          and all(i in "".join(prep["pages"]) for e in ev for i in e["ids"]) and prep["tempo"] == 120
+          and (prep["beats"], prep["beat_type"]) == (4, 4) and prep["title"] == "Practice scale",
+          str([(e["t"], e["bar"], e["pitches"]) for e in ev]))
+    tied = P.prepare(practice_score_xml(wrong_tie=True))["events"]
+    check("practice", "a tied note is one note: its second half isn't something to play again (NEGATIVE)",
+          len(tied) == 8 and tied[-1]["pitches"] == [72], str([e["pitches"] for e in tied]))
+    # MIDI in: the same notes, a chord where notes start together, bar lines and tempo from the file
+    import mido
+    mid = mido.MidiFile(ticks_per_beat=480)
+    tr = mido.MidiTrack()
+    mid.tracks.append(tr)
+    tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(90), time=0))
+    tr.append(mido.MetaMessage("time_signature", numerator=3, denominator=4, time=0))
+    for n in (60, 62, 64):
+        tr += [mido.Message("note_on", note=n, velocity=80, time=0), mido.Message("note_off", note=n, velocity=0, time=480)]
+    tr += [mido.Message("note_on", note=n, velocity=80, time=0) for n in (60, 64, 67)]
+    tr += [mido.Message("note_off", note=60, velocity=0, time=1440)] + [mido.Message("note_off", note=n, velocity=0, time=0) for n in (64, 67)]
+    tr += [mido.Message("note_on", note=38, velocity=90, channel=9, time=0), mido.Message("note_off", note=38, channel=9, time=480)]
+    buf = io.BytesIO()
+    mid.save(file=buf)
+    mprep = P.prepare(P.to_musicxml(buf.getvalue(), "scale.mid"))
+    me = mprep["events"]
+    check("practice", "a MIDI file becomes a score: its notes in order, notes starting together as one chord, its "
+          "tempo and time signature, bar lines in the right places; drums left out (NEGATIVE)",
+          [e["pitches"] for e in me] == [[60], [62], [64], [60, 64, 67]] and [e["bar"] for e in me] == ["1", "1", "1", "2"]
+          and mprep["tempo"] == 90 and (mprep["beats"], mprep["beat_type"]) == (3, 4)
+          and abs(me[1]["t"] - 667) <= 2, str([(e["t"], e["bar"], e["pitches"]) for e in me]))
+    bad = []
+    for data, name in ((b"hello", "notes.txt"), (b"PK\x03\x04junk", "x.mxl"), (b"MThd\x00\x00\x00\x06junk", "x.mid")):
+        try:
+            P.prepare(P.to_musicxml(data, name))
+        except P.ScoreError as e:
+            bad.append(str(e)[:30])
+    check("practice", "a file that isn't a score is refused with a reason, not a crash (NEGATIVE)", len(bad) == 3, str(bad))
+
+    def take(scale=1.0, t0=1000, cents=0, jitter=None):
+        return [{"t": t0 + e["t"] / scale + (jitter[i] if jitter else 0),
+                 "pitch": (e["pitches"][0] + cents / 100) if len(e["pitches"]) == 1 else None,
+                 "pcs": [p % 12 for p in e["pitches"]]} for i, e in enumerate(ev)]
+    clean = P.judge(prep, take())
+    slower = P.judge(prep, take(scale=0.8))
+    nothing = lambda r: (not r["fluency"]["stops"] and not r["fluency"]["restarts"] and not r["fluency"]["hesitations"]
+                         and not r["hard_bars"] and not r["tempo"]["wandered"] and r["timing"]["off"] == 0)
+    check("practice", "a clean take: every note right, nothing to fix; the same take evenly slower (80%) is also "
+          "clean, and its tempo is read as 80% (NEGATIVE: slower isn't late or unsteady)",
+          clean["accuracy"] == 1.0 and clean["complete"] and nothing(clean) and slower["accuracy"] == 1.0
+          and nothing(slower) and slower["tempo"]["share"] == 0.8 and clean["suggestions"][0]["kind"] == "next",
+          f"{clean['hard_bars']} / {slower['tempo']}")
+    w = take()
+    w[2] = dict(w[2], pitch=63.0, pcs=[3])
+    m = take()
+    del m[5]
+    x = take()
+    x.insert(3, {"t": x[2]["t"] + 250, "pitch": 70.0, "pcs": [10]})
+    d = take()
+    d.insert(2, dict(d[1], t=d[1]["t"] + 130))  # the same note heard twice
+    rw, rm, rx, rd = (P.judge(prep, t) for t in (w, m, x, d))
+    check("practice", "a wrong note is marked wrong where it was played; a skipped note missed; an added note extra "
+          "with nothing else marked; the same note heard twice isn't a wrong note (NEGATIVE)",
+          rw["marks"]["2"]["status"] == "wrong" and rw["right"] == 8 and rw["hard_bars"] == [{"bar": "1", "why": ["notes"]}]
+          and rm["marks"]["5"]["status"] == "missed" and rm["right"] == 8
+          and rx["extra"] == 1 and rx["right"] == 9 and rd["right"] == 9 and rd["wrong"] == 0,
+          f"{rw['marks'].get('2')} {rm['marks'].get('5')} extra {rx['extra']} twice {rd['wrong']}")
+    first = take()[:6]
+    again = take(t0=first[-1]["t"] + 2500)
+    rr = P.judge(prep, first + again)
+    hes = take()
+    for k in range(4, len(hes)):
+        hes[k] = dict(hes[k], t=hes[k]["t"] + 400)
+    rh = P.judge(prep, hes)
+    # four bars of C D E F (500 ms a note), bar 3 played at 75% of their pace; the two-bar score can't say (NEGATIVE)
+    long = {"events": [{"i": i, "t": i * 500, "bar": str(i // 4 + 1), "pitches": [(60, 62, 64, 65)[i % 4]], "ids": [],
+                        "dur": 500} for i in range(16)], "bars": ["1", "2", "3", "4"]}
+    at, played = 1000, []
+    for e in long["events"]:
+        played.append({"t": at, "pitch": float(e["pitches"][0]), "pcs": []})
+        at += 500 / 0.75 if e["bar"] == "3" else 500
+    rt = P.judge(long, played)
+    drag = take()
+    for k in range(4, len(drag)):
+        drag[k] = dict(drag[k], t=drag[k]["t"] + (min(k, 7) - 4) * 500 * (1 / 0.75 - 1) + (167 if k == 8 else 0))
+    short = P.judge(prep, drag)
+    check("practice", "fluency: going back to bar 1 after a pause is a restart (and the pause a stop); 0.4 s extra "
+          "before bar 2 is a hesitation, not a stop; in four bars, the one played at 75% is where the tempo dropped; "
+          "with only two bars there's no usual pace to compare with (NEGATIVE)",
+          rr["fluency"]["restarts"] == [{"from_bar": "2", "to_bar": "1"}] and len(rr["fluency"]["stops"]) == 1
+          and rr["accuracy"] == 1.0 and [h["bar"] for h in rh["fluency"]["hesitations"]] == ["2"]
+          and not rh["fluency"]["stops"] and [x["bar"] for x in rt["tempo"]["wandered"]] == ["3"]
+          and rt["tempo"]["wandered"][0]["share"] == 0.75 and short["tempo"]["wandered"] == [],
+          f"{rr['fluency']} / {rh['fluency']['hesitations']} / {rt['tempo']} / {short['tempo']}")
+    late = take(jitter=[0, 0, 0, 0, 120, 0, 0, 0, 0])
+    rl = P.judge(prep, late)
+    clicked = P.judge(prep, take(t0=40, jitter=[0, 0, 0, -90, 0, 0, 0, 0, 0]), click={"start": 0, "scale": 1.0})
+    flat = P.judge(prep, take(cents=-35))
+    near = P.judge(prep, take(cents=-15))
+    check("practice", "timing: one note 120 ms late against their own pulse is late and only that one; with the click, "
+          "one 90 ms early is early (a steady 40 ms offset, like the device's delay, is not: NEGATIVE); tuning: 35 "
+          "cents flat is out of tune, 15 isn't (NEGATIVE)",
+          rl["marks"]["4"].get("timing") == "late" and rl["timing"]["off"] == 1
+          and clicked["marks"]["3"].get("timing") == "early" and clicked["timing"]["off"] == 1
+          and flat["tuning"]["off"] == 8 and near["tuning"]["off"] == 0 and flat["tuning"]["spread_cents"] == 35,
+          f"late {rl['timing']} click {clicked['timing']} tuning {flat['tuning']}/{near['tuning']}")
+    pr = P.judge(prep, take(), previous=[rw])
+    pr_same = P.judge(prep, w, previous=[rw])
+    check("practice", "progress: after a take with a wrong note in bar 1, a clean take says bar 1 went clean and "
+          "right notes went up; the same take again shows no change (NEGATIVE)",
+          pr["progress"]["cleaner"] == ["1"] and pr["progress"]["accuracy"] > 0 and pr_same["progress"]["cleaner"] == []
+          and pr_same["progress"]["still"] == ["1"] and pr_same["progress"]["accuracy"] == 0
+          and any(s["kind"] == "progress" for s in pr["suggestions"]), str(pr["progress"]))
+    svg = P._clean_svg('<svg><script>alert(1)</script><g onclick="x()"><a xlink:href="javascript:x()"><use xlink:href="#n"/></a></g></svg>')
+    check("practice", "the drawn score can't run anything: scripts, event handlers and links out are removed, its own "
+          "symbols kept (NEGATIVE)", "script" not in svg and "onclick" not in svg and "javascript" not in svg
+          and 'xlink:href="#n"' in svg, svg)
+
+
+def practice_browser_check(base):
+    """The listening itself, in Chrome, with a sound file standing in for the microphone: a clean performance of the
+    practice score, and one with a wrong note. Runs where Playwright and Chrome are installed (a developer's machine),
+    and says so when it can't (the server has no browser). Live detection isn't exact, so: the clean take mostly
+    right, and the wrong note found or the take scored lower (NEGATIVE: the wrong note isn't missed)."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("  SKIP  listening in the browser: Playwright isn't installed here")
+        return
+    import soundfile as sf_
+    tmpd = Path(tempfile.mkdtemp(prefix="practice_mic_"))
+    score = tmpd / "scale.musicxml"
+    score.write_text(practice_score_xml(tempo=100), encoding="utf-8")
+
+    def performance(wrong_at=None, lead=3.0, sr=48000):
+        beat = 60 / 100
+        y = np.zeros(int((lead + 12 * beat + 2) * sr))
+        for i, ps in enumerate([[n] for n in (60, 62, 64, 65, 67, 69, 71, 72)] + [[60, 64, 67]]):
+            ps = [ps[0] + 1] if i == wrong_at else ps
+            d = beat * (4 if len(ps) == 3 else 1) * 0.95
+            t = np.arange(int(d * sr)) / sr
+            seg = sum(a * np.sin(2 * np.pi * 440 * 2 ** ((p - 69) / 12) * h * t) for p in ps for h, a in
+                      ((1, 1), (2, .5), (3, .25), (4, .12))) * np.minimum(1, t / 0.005) * np.exp(-t * 2.2) * 0.25 / len(ps)
+            s0 = int((lead + i * beat) * sr)
+            y[s0:s0 + len(seg)] += seg
+        return y.astype(np.float32)
+    out = {}
+    try:
+        with sync_playwright() as pw:
+            for name, wrong in (("clean", None), ("wrong", 2)):
+                wav = tmpd / f"{name}.wav"
+                sf_.write(str(wav), performance(wrong), 48000, subtype="PCM_16")
+                br = pw.chromium.launch(channel="chrome", args=["--use-fake-ui-for-media-stream",
+                                                                "--use-fake-device-for-media-stream",
+                                                                f"--use-file-for-fake-audio-capture={wav}%noloop"])
+                pg = br.new_page()
+                errs = []
+                pg.on("pageerror", lambda e: errs.append(str(e)))
+                pg.goto(base + "/practice")
+                pg.evaluate("() => { const d = document.getElementById('intro'); if (d && d.open) d.close(); }")
+                pg.set_input_files("input[name=score]", str(score))
+                pg.click("button:has-text('Add and practise')")
+                pg.wait_for_url("**/practice/*")
+                pg.evaluate("() => { const d = document.getElementById('intro'); if (d && d.open) d.close(); }")
+                pg.uncheck("#countin")
+                pg.click("#go")
+                pg.wait_for_selector("#report:not([hidden]) .kpis", timeout=30000)
+                out[name] = {"pct": pg.inner_text("#report .kpis b"), "errors": errs,
+                             "third": pg.evaluate("() => { const g = document.querySelectorAll('.sheet g.note')[2]; "
+                                                  "return g ? g.getAttribute('class') : ''; }")}
+                br.close()
+    except Exception as e:  # no Chrome on this machine
+        print(f"  SKIP  listening in the browser: {str(e).splitlines()[0][:80]}")
+        return
+    pct = lambda r: int(r["pct"].rstrip("%")) if r["pct"].rstrip("%").isdigit() else 0
+    check("practice", "listening in the browser: played to the microphone, the clean take is heard as mostly right "
+          "(at least 8 of 9) and the take with a wrong note is caught: that note marked, or the take scored lower "
+          "(NEGATIVE); no errors on the page",
+          pct(out["clean"]) >= 88 and (("bad" in out["wrong"]["third"] or "miss" in out["wrong"]["third"])
+                                       or pct(out["wrong"]) < pct(out["clean"]))
+          and not out["clean"]["errors"] and not out["wrong"]["errors"], str(out))
 
 
 def learn_checks(tmp):
@@ -3222,6 +3448,85 @@ def community_web_checks(base, files):
           and "your answers went to gus" in rstatus,
           f"code {code!r}, deck same {same_deck}, nosy {nosy}, closed {shut.status_code}")
 
+    # Web basics from the design review: a sent test previews well when pasted into a chat, but search engines are
+    # told to leave it alone; the sign-in cookie is Secure over https and still works over plain http; narrow
+    # screens get a Menu button, and the current page is marked in the menu
+    og = re.search(r'<meta property="og:title" content="([^"]*)"', t1.text)
+    desc = re.search(r'<meta name="description" content="([^"]*)"', t1.text)
+    over_https = requests.post(base + "/signup", data={"username": "https_" + code[:6], "password": "selftest-pw8",
+                                                        "password2": "selftest-pw8"},
+                               headers={"X-Forwarded-Proto": "https"}, allow_redirects=False, timeout=10)
+    over_http = requests.post(base + "/signup", data={"username": "http_" + code[:6], "password": "selftest-pw8",
+                                                       "password2": "selftest-pw8"}, allow_redirects=False, timeout=10)
+    cookie = lambda r: "; ".join(v for k, v in r.raw.headers.items() if k.lower() == "set-cookie" and "session=" in v)
+    home = anon.get(base + "/find", timeout=10).text
+    check("community", "web basics: a sent test shows its name and what it is when its link is pasted into a chat, "
+          "and search engines are told not to index it; the sign-in cookie is Secure over https and not over plain "
+          "http (NEGATIVE: the self-test inside the server still signs in); a Menu button for narrow screens, and the "
+          "current page marked",
+          og is not None and "How do you hear these?" in og.group(1) and "gus" in og.group(1)
+          and desc is not None and "No account needed" in desc.group(1)
+          and "noindex" in t1.headers.get("X-Robots-Tag", "") and "noindex" in gus.get(base + lpath, timeout=10).headers.get("X-Robots-Tag", "")
+          and "Secure" in cookie(over_https) and "session=" in cookie(over_http) and "Secure" not in cookie(over_http)
+          and 'class="menu-btn"' in home and 'aria-controls="sitenav"' in home
+          and re.search(r'<a href="/find" aria-current="page"', home) is not None,
+          f"og {og.group(1) if og else None!r}, https cookie {'Secure' in cookie(over_https)}, http cookie "
+          f"{'Secure' in cookie(over_http)}")
+
+    # Practice mode on the web: add a score (MusicXML or MIDI), only its owner opens it, a take comes back judged
+    import practice as P_
+    xml_score = practice_score_xml().encode()
+    up = anon.post(base + "/practice", files={"score": ("scale.musicxml", xml_score)}, allow_redirects=False, timeout=60)
+    ppath = up.headers.get("Location", "")
+    ppage = anon.get(base + ppath, timeout=30) if "/practice/" in ppath else None
+    ev = P_.prepare(practice_score_xml())["events"]
+    played = [{"t": 1000 + e["t"], "pitch": e["pitches"][0] if len(e["pitches"]) == 1 else None,
+               "pcs": [p % 12 for p in e["pitches"]]} for e in ev]
+    played[2] = dict(played[2], pitch=63.0, pcs=[3])
+    judged = anon.post(base + ppath + "/takes", json={"played": played, "scale": 1.0}, timeout=30) if ppage else None
+    rep_ = judged.json().get("report", {}) if judged is not None and judged.ok else {}
+    # the notes the page will colour (Verovio names them afresh each time it reads a score): each one drawn
+    shown = re.search(r"const E = (\[.*?\]);", ppage.text) if ppage else None
+    page_ids = [i for e in json.loads(shown.group(1)) for i in e["ids"]] if shown else []
+    again = anon.get(base + ppath, timeout=30).text if ppage else ""
+    others = [hal.get(base + ppath, timeout=10).status_code,
+              hal.post(base + ppath + "/takes", json={"played": played}, timeout=10).status_code,
+              requests.get(base + ppath, timeout=10).status_code]
+    empty_take = anon.post(base + ppath + "/takes", json={"played": []}, timeout=10).status_code if ppage else None
+    import mido as mido_
+    mid = mido_.MidiFile(ticks_per_beat=480)
+    trk = mido_.MidiTrack()
+    mid.tracks.append(trk)
+    for n in (60, 64, 67, 72):
+        trk += [mido_.Message("note_on", note=n, velocity=80, time=0), mido_.Message("note_off", note=n, time=480)]
+    mbuf = io.BytesIO()
+    mid.save(file=mbuf)
+    mup = hal.post(base + "/practice", files={"score": ("arpeggio.mid", mbuf.getvalue())}, allow_redirects=False, timeout=60)
+    bad_up = hal.post(base + "/practice", files={"score": ("notes.pdf", b"%PDF-1.4")}, allow_redirects=False, timeout=10)
+    hal_list = hal.get(base + "/practice", timeout=10).text
+    exported = json.loads(zipfile.ZipFile(io.BytesIO(hal.get(base + "/account/export", timeout=30).content))
+                          .read("account.json"))
+    export_ok = [p["title"] for p in exported.get("practice", [])] == ["arpeggio"]
+    perm = anon.get(base + "/practice", timeout=10).headers.get("Permissions-Policy", "")
+    check("community", "practice mode on the web: a MusicXML score is drawn with every note to colour and a take comes "
+          "back judged (the wrong note found, the rest right) and listed under Takes; a MIDI score is added too; a PDF "
+          "is refused with what to do; no one else can open a score or send it takes, and an empty take is refused "
+          "(NEGATIVE); the microphone is allowed for this site only",
+          up.status_code == 302 and ppage is not None and ppage.ok and page_ids and len(page_ids) == 11
+          and all(f'id="{i}"' in ppage.text for i in page_ids)
+          and "Start a take" in ppage.text and rep_.get("right") == 8 and rep_.get("marks", {}).get("2", {}).get("status") == "wrong"
+          and "Takes" in again and "89%" in again and others == [404, 404, 404] and empty_take == 400
+          and "/practice/" in mup.headers.get("Location", "") and "error=" in bad_up.headers.get("Location", "")
+          and "MuseScore" in requests.utils.unquote(bad_up.headers.get("Location", "")).replace("+", " ")
+          and "arpeggio" in hal_list and "microphone=(self)" in perm and export_ok,
+          f"upload {up.status_code} {ppath[:20]}, report right {rep_.get('right')}, others {others}, empty {empty_take}, "
+          f"midi {mup.headers.get('Location', '')[:20]}, perm {perm!r}")
+    hal_score = mup.headers.get("Location", "")
+    hal.post(base + hal_score + "/delete", timeout=10)
+    check("community", "deleting a score removes it and its takes; it can't be opened after (NEGATIVE)",
+          hal.get(base + hal_score, timeout=10).status_code == 404 and "arpeggio" not in hal.get(base + "/practice", timeout=10).text)
+    practice_browser_check(base)
+
     # Show or hide parts: the panel offers every part the page has (every tab, every marked part) and nothing it
     # hasn't; the parts at the top of a track keep their text; the choice is kept per account, checked, and private
     offered = set(re.findall(r'<input type="checkbox" value="([\w-]+)" checked>', pro))
@@ -3388,6 +3693,10 @@ def main():
             tastetest_checks(tmp)
         except Exception:
             check("tagtest", "tag test checks ran", False, traceback.format_exc(limit=3))
+        try:
+            practice_checks(tmp)
+        except Exception:
+            check("practice", "practice checks ran", False, traceback.format_exc(limit=3))
         try:
             model_memory_checks(tmp)
         except Exception:

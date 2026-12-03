@@ -116,6 +116,14 @@ def init(path):
                 id INTEGER PRIMARY KEY AUTOINCREMENT, link_id INTEGER NOT NULL REFERENCES test_links(id),
                 name TEXT NOT NULL DEFAULT '', picks TEXT NOT NULL, q TEXT NOT NULL, created REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS responses_by_link ON test_responses(link_id, created);
+            CREATE TABLE IF NOT EXISTS practice_scores (
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL,
+                created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS practice_by_owner ON practice_scores(owner, created);
+            CREATE TABLE IF NOT EXISTS practice_takes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, score_id TEXT NOT NULL REFERENCES practice_scores(id),
+                settings TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS takes_by_score ON practice_takes(score_id, created);
         """)
 
 
@@ -702,6 +710,77 @@ def delete_test_link(user_id, link_id):
             db.execute("DELETE FROM test_links WHERE id = ?", (link_id,))
 
 
+# ---------------------------------------------------------------- practice mode (practice.py)
+# A score belongs to an owner: "u<id>" for an account, "b<browser id>" for a browser without one (kept a week). Only
+# its owner opens it. Its takes are reports on how each attempt went (no audio).
+MAX_PRACTICE_SCORES = 60
+MAX_TAKES = 200          # per score: the oldest go first
+BROWSER_SCORE_DAYS = 7
+
+
+def add_practice_score(owner, sid, title, source):
+    with _connect() as db:
+        db.execute("INSERT INTO practice_scores (id, owner, title, source, created) VALUES (?, ?, ?, ?, ?)",
+                   (sid, owner, (title or "Score").strip()[:100] or "Score", source, time.time()))
+
+
+def practice_count(owner):
+    with _connect() as db:
+        return db.execute("SELECT COUNT(*) FROM practice_scores WHERE owner = ?", (owner,)).fetchone()[0]
+
+
+def practice_scores(owner):
+    with _connect() as db:
+        rows = db.execute("SELECT s.*, (SELECT COUNT(*) FROM practice_takes t WHERE t.score_id = s.id) AS takes, "
+                          "(SELECT MAX(created) FROM practice_takes t WHERE t.score_id = s.id) AS last_take "
+                          "FROM practice_scores s WHERE owner = ? ORDER BY COALESCE(last_take, created) DESC",
+                          (owner,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def practice_score(owner, sid):
+    with _connect() as db:
+        r = db.execute("SELECT * FROM practice_scores WHERE id = ? AND owner = ?", (sid, owner)).fetchone()
+    return dict(r) if r else None
+
+
+def add_take(sid, settings, report):
+    with _connect() as db:
+        tid = db.execute("INSERT INTO practice_takes (score_id, settings, report, created) VALUES (?, ?, ?, ?)",
+                         (sid, json.dumps(settings), json.dumps(report), time.time())).lastrowid
+        db.execute("DELETE FROM practice_takes WHERE score_id = ? AND id NOT IN (SELECT id FROM practice_takes "
+                   "WHERE score_id = ? ORDER BY created DESC, id DESC LIMIT ?)", (sid, sid, MAX_TAKES))
+    return tid
+
+
+def takes(sid, limit=MAX_TAKES):
+    """A score's takes, newest first: {id, created, settings, report}."""
+    with _connect() as db:
+        rows = db.execute("SELECT * FROM practice_takes WHERE score_id = ? ORDER BY created DESC, id DESC LIMIT ?",
+                          (sid, limit)).fetchall()
+    return [{"id": r["id"], "created": r["created"], "settings": json.loads(r["settings"]),
+             "report": json.loads(r["report"])} for r in rows]
+
+
+def delete_practice_score(owner, sid):
+    """Returns True if it was theirs (the app then deletes its files)."""
+    with _connect() as db:
+        if not db.execute("SELECT 1 FROM practice_scores WHERE id = ? AND owner = ?", (sid, owner)).fetchone():
+            return False
+        db.execute("DELETE FROM practice_takes WHERE score_id = ?", (sid,))
+        db.execute("DELETE FROM practice_scores WHERE id = ?", (sid,))
+    return True
+
+
+def old_browser_scores(days=BROWSER_SCORE_DAYS):
+    """Scores of browsers without an account, not opened for practice in `days`: (owner, id) to clear away."""
+    cutoff = time.time() - days * 86400
+    with _connect() as db:
+        return [(r["owner"], r["id"]) for r in db.execute(
+            "SELECT s.owner, s.id FROM practice_scores s WHERE s.owner LIKE 'b%' AND "
+            "COALESCE((SELECT MAX(created) FROM practice_takes t WHERE t.score_id = s.id), s.created) < ?", (cutoff,))]
+
+
 # ---------------------------------------------------------------- impact, counted without anyone in it
 SMALL = 10  # counts under this are shown as "fewer than 10", so no one can be picked out
 
@@ -733,7 +812,11 @@ def export(user_id):
             "tag_test_links": [{"label": l["label"], "made": l["created"], "open": l["open"], "test": l["steps"],
                                 "responses": [{k: r[k] for k in ("name", "picks", "q", "created")}
                                               for r in test_responses(user_id, l["id"])]}
-                               for l in test_links(user_id)]}
+                               for l in test_links(user_id)],
+            "practice": [{"title": p["title"], "source": p["source"], "added": p["created"],
+                          "takes": [{"when": t["created"], "settings": t["settings"], "report": t["report"]}
+                                    for t in takes(p["id"])]}
+                         for p in practice_scores(f"u{user_id}")]}
 
 
 def delete_account(user_id):
@@ -742,6 +825,9 @@ def delete_account(user_id):
         leave_group(user_id, g["id"])
     for l in test_links(user_id):  # their test links, with the answers people sent to them
         delete_test_link(user_id, l["id"])
+    practice = [p["id"] for p in practice_scores(f"u{user_id}")]  # their scores and takes (the app removes files)
+    for sid in practice:
+        delete_practice_score(f"u{user_id}", sid)
     with _connect() as db:
         jobs = [r["job_id"] for r in db.execute("SELECT job_id FROM saved WHERE user_id = ?", (user_id,))]
         _delete_posts(db, "user_id = ?", (user_id,))  # their posts, with everyone's comments on them
@@ -752,7 +838,7 @@ def delete_account(user_id):
         for table in ("feedback", "corrections", "interest", "recordings", "group_shares", "group_members", "saved"):
             db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM users WHERE id = ?", (user_id,))
-    return jobs
+    return jobs + [f"practice/{sid}" for sid in practice]
 
 
 def store_summary(job_id, summary):

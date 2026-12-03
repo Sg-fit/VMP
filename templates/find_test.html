@@ -1,5 +1,6 @@
 {% extends "base.html" %}
-{% block title %}Tag test · Music Inspiration Analyzer{% endblock %}
+{% block title %}{% if link %}{{ link.label }} · a listening test from {{ link.owner }}{% else %}Tag test · Music Inspiration Analyzer{% endif %}{% endblock %}
+{% block description %}{% if link %}About 5 minutes: hear {{ (link.steps|length - 1) if link.steps else 6 }} short clips and pick the words that fit each one, then a few questions. No account needed, and at the end you get music picked from your answers.{% else %}Listen to short clips and pick the words that fit, and we'll find music with your own words.{% endif %}{% endblock %}
 {% block head %}
 <style>
   .tt { max-width: 760px; }
