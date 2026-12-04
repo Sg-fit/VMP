@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Practice · Music Inspiration Analyzer{% endblock %}
-{% block description %}Practise a written song with a coach that listens: right notes, timing, tuning, stops and hesitations, take after take.{% endblock %}
+{% block description %}Practise a written song with a coach that listens: play it through or work on passages, and see right notes, timing, tuning and fluency improve.{% endblock %}
 {% block head %}
 <style>
   .pwrap { max-width: 780px; }
@@ -15,9 +15,13 @@
   ul.slist { list-style: none; padding: 0; margin: 0; }
   ul.slist li { padding: 12px 0; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between;
                 gap: 12px; flex-wrap: wrap; align-items: baseline; }
-  .how { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 18px 0 6px; }
+  .how { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin: 18px 0 6px; }
   .how div { border-top: 2px solid var(--accent); padding-top: 8px; font-size: .92rem; }
   .how b { display: block; margin-bottom: 2px; }
+  .recent { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin: 8px 0 18px; }
+  .recent a.card { display: block; margin: 0; color: var(--ink); text-decoration: none; }
+  .recent a.card:hover { border-color: var(--muted); }
+  .recent ul { margin: 6px 0 0; padding-left: 1.1em; font-size: .88rem; }
 </style>
 {% endblock %}
 {% block content %}
@@ -25,21 +29,35 @@
   <p class="eyebrow">Practice</p>
   <h1>Practise a song with a coach that listens.</h1>
   <p class="lede">Add the score you're learning. Play it to your microphone: the notes turn green, red or amber as you
-    go, and after each take you get what to work on next. The listening happens in your browser; nothing is
-    recorded or uploaded.</p>
+    go. Play it through, or work on passages: go back, repeat a few bars, loop them, and it keeps up and tells you
+    how each passage came along. The listening happens in your browser; nothing is recorded or uploaded.</p>
+  {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+  {% if recent %}
+  <h2>Pick up where you left off</h2>
+  <div class="recent">
+    {% for r in recent %}
+    <a class="card" href="{{ url_for('practice_score_page', sid=r.score.id) }}">
+      <b>{{ r.score.title }}</b>
+      <span class="muted small"> · {{ 'worked on passages' if r.kind == 'session' else 'played through' }} {{ r.when|datetime(true) }}</span>
+      {% if r.todo %}<ul>{% for t in r.todo %}<li>{{ t }}</li>{% endfor %}</ul>{% endif %}
+    </a>
+    {% endfor %}
+  </div>
+  {% endif %}
   <div class="how">
     <div><b>Right notes</b>Each note and chord against the score, missed and extra notes too.</div>
     <div><b>Timing and tuning</b>Early or late against the click or your own pulse; notes out of tune.</div>
-    <div><b>Fluency</b>Stops, restarts, hesitations and where the tempo slips, take after take.</div>
+    <div><b>Fluency</b>Stops, restarts, hesitations and where the tempo slips.</div>
+    <div><b>Passages</b>Each stretch you work on, from the first try to the last, a map of the bars, and what to
+      practise next.</div>
   </div>
-  {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
 
   {% if scores %}
   <h2>Your scores</h2>
   <ul class="slist">
     {% for s in scores %}
     <li><a href="{{ url_for('practice_score_page', sid=s.id) }}"><b>{{ s.title }}</b></a>
-      <span class="muted small">{{ s.takes }} take{{ 's' if s.takes != 1 }}{% if s.last_take %} · last {{ s.last_take|datetime(true) }}{% endif %}
+      <span class="muted small">{% if s.takes %}practised {{ s.takes }} time{{ 's' if s.takes != 1 }}{% else %}not practised yet{% endif %}{% if s.last_take %} · last {{ s.last_take|datetime(true) }}{% endif %}
         · {{ {'midi': 'from MIDI', 'analysis': 'from an analysis'}.get(s.source, 'MusicXML') }}</span></li>
     {% endfor %}
   </ul>
@@ -65,6 +83,6 @@
   </div>
   <p class="muted small">{% if not user %}Without an account your scores stay in this browser for {{ keep_days }} days
     after you last practise. <a href="{{ url_for('login', next=request.path) }}">Sign in</a> to keep them and your
-    progress.{% else %}Up to {{ max_scores }} scores. Each take keeps its report, never the sound.{% endif %}</p>
+    progress.{% else %}Up to {{ max_scores }} scores. Each take and session keeps its report, never the sound.{% endif %}</p>
 </div>
 {% endblock %}

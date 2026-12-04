@@ -13,6 +13,7 @@
   #go { min-width: 150px; font-size: 1rem; }
   .pr .status { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: center; margin: 0 0 12px;
                 padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }
+  @media (max-width: 560px) { .pr .status { grid-template-columns: 1fr; } }  /* the tuner under the cue on a phone */
   #cue { font-size: 1.2rem; font-weight: 600; min-height: 1.6em; }
   #cue.bad { color: var(--err); }
   .tuner { display: flex; gap: 10px; align-items: center; font-variant-numeric: tabular-nums; }
@@ -46,6 +47,19 @@
   .report li { margin: 6px 0; }
   .help { font-size: .85rem; color: var(--muted); }
   table.takes { font-size: .88rem; }
+  .modes { margin: 0 0 6px; }
+  #loopbox[hidden], #livebox[hidden] { display: none; }
+  #loopbox select { font: inherit; min-height: 40px; padding: 4px 8px; border: 1px solid var(--line);
+                    border-radius: var(--radius); background: var(--bg); color: var(--ink); }
+  body.session-mode .sheet { cursor: pointer; }
+  .sheet rect.barmap { pointer-events: none; }
+  .sheet rect.loopmark { fill: #0969da; fill-opacity: .07; stroke: #0969da; stroke-width: 18; stroke-opacity: .5; pointer-events: none; }
+  .live { list-style: none; padding: 0; margin: 0 0 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .live li { border: 1px solid var(--line); border-radius: var(--r-pill); padding: 4px 12px; font-size: .88rem; background: var(--surface); }
+  .live li.now { border-color: var(--accent); }
+  .live .ok { color: #1a7f37; } .live .no { color: #cf222e; }
+  table.passages { font-size: .9rem; margin: 8px 0 14px; }
+  .maplegend i { border-radius: 2px; }
 </style>
 {% endblock %}
 {% block content %}
@@ -56,13 +70,27 @@
     nothing is recorded or uploaded, only what was heard (which notes, when) goes to make the report.
     Space starts and stops.</p>
 
+  <div class="modes seg" id="modeseg" role="group" aria-label="How you're practising">
+    <button type="button" data-mode="take" aria-pressed="{{ 'true' if mode == 'take' else 'false' }}">Play it through</button>
+    <button type="button" data-mode="session" aria-pressed="{{ 'true' if mode == 'session' else 'false' }}">Work on passages</button></div>
+  <p class="help" id="modehelp"></p>
+
+  <div class="top" id="loopbox" role="group" aria-label="Loop a passage" hidden>
+    <label>Loop bars <select id="lfrom" aria-label="Loop from bar"><option value="">–</option>
+      {% for b in prepared.bars %}<option>{{ b }}</option>{% endfor %}</select></label>
+    <label>to <select id="lto" aria-label="Loop to bar"><option value="">–</option>
+      {% for b in prepared.bars %}<option>{{ b }}</option>{% endfor %}</select></label>
+    <button id="lclear" class="btn secondary" type="button">No loop</button>
+    <span class="help">or click a bar on the score, then another</span>
+  </div>
+
   <div class="top" role="group" aria-label="Practice settings">
     <button id="go" class="btn primary" type="button">Start a take</button>
     <label>Tempo <input id="speed" type="range" min="40" max="120" step="5" value="100" aria-describedby="speedv">
       <span id="speedv">100%</span></label>
     <label><input id="click" type="checkbox"> Click</label>
-    <label><input id="countin" type="checkbox" checked> Count in a bar</label>
-    <span class="seg" role="group" aria-label="Show the music as">
+    <label><input id="countin" type="checkbox" checked> <span id="countinlabel">Count in a bar</span></label>
+    <span class="seg" id="viewseg" role="group" aria-label="Show the music as">
       <button type="button" data-view="sheet" aria-pressed="true">Score</button>
       <button type="button" data-view="lane" aria-pressed="false">Note lane</button></span>
   </div>
@@ -73,22 +101,37 @@
       <b id="tnote">–</b><span class="needle" aria-hidden="true"><i id="tneedle"></i></span><span id="tcents" class="help"></span></div>
   </div>
 
+  <div id="livebox" hidden><ul class="live" id="live" aria-label="Passages so far"></ul></div>
   <div id="sheet" class="sheet">{% for p in prepared.pages %}{{ p|safe }}{% endfor %}</div>
   <canvas id="lane" hidden aria-label="The notes as a lane: what's next on the right"></canvas>
   <div class="legend"><span><i style="background:#0969da"></i>next</span><span><i style="background:#1a7f37"></i>right</span>
     <span><i style="background:#cf222e"></i>wrong</span><span><i style="background:#cf222e;opacity:.45"></i>missed</span>
-    <span><i style="background:#9a6700"></i>early or late</span></div>
+    <span><i style="background:#9a6700"></i>early or late</span>
+    <span class="maplegend" id="maplegend" hidden>· bars, as they ended: <i style="background:#1a7f37;opacity:.35"></i>clean
+      <i style="background:#bf8700;opacity:.35"></i>not quite smooth <i style="background:#cf222e;opacity:.35"></i>mistakes
+      (deeper: played more)</span></div>
 
   <section id="report" class="report" {{ 'hidden' if not last }} aria-live="polite">
-    {% if last %}<h2>Your last take</h2><p class="help">Start a take to get a new report.</p>
-    <ol>{% for s in last.suggestions %}<li>{{ s.text }}</li>{% endfor %}</ol>{% endif %}
+    {% if last %}<h2>{{ 'Your last session' if last.kind == 'session' else 'Your last take' }}</h2>
+    <p class="help">What it said to work on next. Start again to get a new report.</p>
+    <ol>{% for s in (last.next if last.kind == 'session' else last.suggestions) %}<li>{{ s.text }}</li>{% endfor %}</ol>{% endif %}
   </section>
 
-  {% if history %}
+  {% if sessions %}
+  <h2>Sessions on passages</h2>
+  <table class="takes"><thead><tr><th>When</th><th>Minutes</th><th>Passages (times played)</th><th>Clean attempts</th>
+    <th>Bars played</th></tr></thead><tbody>
+    {% for t in sessions %}{% set r = t.report %}<tr><td>{{ t.created|datetime }}</td><td>{{ r.minutes }}</td>
+      <td>{% for p in r.passages %}{{ p.from_bar }}{% if p.to_bar != p.from_bar %}–{{ p.to_bar }}{% endif %} ({{ p.times }}){{ ', ' if not loop.last }}{% else %}–{% endfor %}</td>
+      <td>{{ r.passages|sum(attribute='clean_times') }} of {{ r.attempts }}</td>
+      <td>{{ r.played_bars|length }} of {{ r.of_bars }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% endif %}
+  {% if takes %}
   <h2>Takes</h2>
   <table class="takes"><thead><tr><th>When</th><th>Right notes</th><th>Reached</th><th>Stops</th><th>Restarts</th>
     <th>Hesitations</th><th>Hard bars</th><th>Tempo</th></tr></thead><tbody>
-    {% for t in history %}{% set r = t.report %}<tr><td>{{ t.created|datetime }}</td>
+    {% for t in takes %}{% set r = t.report %}<tr><td>{{ t.created|datetime }}</td>
       <td>{{ (r.accuracy * 100)|round|int if r.accuracy is not none else '–' }}%</td>
       <td>bar {{ r.reached_bar or '–' }} of {{ r.of_bars }}</td><td>{{ r.fluency.stops|length }}</td>
       <td>{{ r.fluency.restarts|length }}</td><td>{{ r.fluency.hesitations|length }}</td>
@@ -107,6 +150,12 @@
   const TEMPO = {{ prepared.tempo|tojson }}, BEATS = {{ prepared.beats|tojson }}, BEAT_TYPE = {{ prepared.beat_type|tojson }};
   const RULES = {{ rules|tojson }};
   const POST_URL = {{ url_for('practice_take', sid=sc.id)|tojson }};
+  const SESSION_URL = {{ url_for('practice_session', sid=sc.id)|tojson }};
+  const LAST = {{ (last if last and last.kind == 'session' else none)|tojson }};
+  const BARS = {{ prepared.bars|tojson }}, BAR_ORDER = {};
+  BARS.forEach((b, i) => { BAR_ORDER[b] = i; });
+  const SAVE_KEY = 'practice-session-' + {{ sc.id|tojson }};
+  let mode = {{ mode|tojson }};
   const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
   const nameOf = m => NAMES[((Math.round(m) % 12) + 12) % 12] + (Math.floor(Math.round(m) / 12) - 1);
   const $ = id => document.getElementById(id);
@@ -228,7 +277,7 @@
       }
       if (age > 220 || rms < gate * 0.6) closeNote();
     }
-    if (running && pos >= E.length && now - lastHeardAt > 2500) stop();
+    if (running && mode === 'take' && pos >= E.length && now - lastHeardAt > 2500) stop();
   }
   function closeNote() {
     if (!open) return;
@@ -239,7 +288,7 @@
     if (pitch == null && !pcs.length) return;
     const h = {t: Math.round(n.t), pitch: pitch == null ? null : Math.round(pitch * 100) / 100, pcs};
     played.push(h); lastHeardAt = n.t;
-    follow(h);
+    if (mode === 'session') sessionFollow(h); else follow(h);
   }
 
   // ---- following live (the server judges the whole take afterwards; this is for the cues as you go)
@@ -265,7 +314,7 @@
   }
   function judgeLive(i, h) {
     let cls = 'ok';
-    if (clickOn) {
+    if (clickOn && mode === 'take') {  // a session starts anywhere: its timing is judged afterwards, on your own pulse
       const raw = h.t - (clickStart + E[i].t / scale);
       offsets.push(raw);
       const dev = raw - median(offsets.slice(-12));
@@ -286,18 +335,140 @@
   }
 
   // ---- the click: scheduled on the audio clock, beat 1 accented, high enough to stay out of the pitch range
+  const beatSec = () => 60 / (TEMPO * scale) * (4 / BEAT_TYPE);
+  function click1(at, accent) {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.frequency.value = accent ? 2000 : 1600;
+    g.gain.setValueAtTime(0.0001, at); g.gain.exponentialRampToValueAtTime(0.4, at + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + 0.03);
+    o.connect(g).connect(ac.destination); o.start(at); o.stop(at + 0.04);
+    clickTimes.push((at - takeStart) * 1000); if (clickTimes.length > 8) clickTimes.shift();
+  }
   function scheduleClicks() {
     if (clickStart == null) return;
-    const beat = 60 / (TEMPO * scale) * (4 / BEAT_TYPE);
     while (nextClick < ac.currentTime + 0.12 && (clickOn || nextClick < takeStart - 0.001)) {
-      const o = ac.createOscillator(), g = ac.createGain();
-      o.frequency.value = beatN % BEATS === 0 ? 2000 : 1600;
-      g.gain.setValueAtTime(0.0001, nextClick); g.gain.exponentialRampToValueAtTime(0.4, nextClick + 0.002);
-      g.gain.exponentialRampToValueAtTime(0.0001, nextClick + 0.03);
-      o.connect(g).connect(ac.destination); o.start(nextClick); o.stop(nextClick + 0.04);
-      clickTimes.push((nextClick - takeStart) * 1000); if (clickTimes.length > 8) clickTimes.shift();
-      nextClick += beat; beatN++;
+      click1(nextClick, beatN % BEATS === 0);
+      nextClick += beatSec(); beatN++;
     }
+  }
+  function countIn(at) { for (let j = 0; j < BEATS; j++) click1(at + j * beatSec(), j === 0); }
+
+  // ---- working on passages: follow wherever they go. The same rules as the server's (practice.follow), simpler:
+  // the report afterwards is the server's, over the whole session
+  let sPos = null, near = 0, lostBuf = [], provisional = [], attempt = null, live = [], lastNoteT = null, loopSel = null;
+  const ordinal = n => n + (n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+  const span = (a, b) => a === b ? `Bar ${a}` : `Bars ${a}–${b}`;
+  const round5 = x => 5 * Math.round(x / 5);
+  function loopRange() {
+    const f = $('lfrom').value, t = $('lto').value || f;
+    if (!f) return null;
+    const a = E.findIndex(e => e.bar === f);
+    let b = E.findIndex((e, i) => i >= a && e.bar === t);
+    if (a < 0 || b < 0) return null;
+    while (b + 1 < E.length && E[b + 1].bar === t) b++;
+    return [a, b];
+  }
+  function locate(buf) {  // where these heard notes are, one after another: in the loop first, then nearest
+    const L = buf.length; let best = null;
+    for (let k = 0; k + L <= E.length; k++) {
+      let ok = true;
+      for (let j = 0; j < L && ok; j++) ok = matches(E[k + j], buf[j]);
+      if (!ok) continue;
+      const key = [loopSel && k >= loopSel[0] && k + L - 1 <= loopSel[1] ? 1 : 0, -Math.abs(k - near)];
+      if (!best || key[0] > best.key[0] || (key[0] === best.key[0] && key[1] > best.key[1])) best = {k, key};
+    }
+    return best ? best.k : null;
+  }
+  function sRight(i, h) {
+    if (!attempt) attempt = {from: i, to: i, right: 0, wrong: 0, missed: 0, stops: 0, firstT: h.t, firstE: i, lastT: h.t, lastE: i};
+    else if (i > attempt.lastE && (h.t - attempt.lastT) - (E[i].t - E[attempt.lastE].t) / scale > RULES.stop * 1000) {
+      attempt.stops++; say(`A stop before bar ${E[i].bar}`, true);
+    }
+    judgeLive(i, h);
+    attempt.right++; attempt.to = Math.max(attempt.to, i); attempt.lastT = h.t; attempt.lastE = i;
+  }
+  function undoProvisional() {
+    if (attempt) attempt.wrong -= provisional.length;
+    provisional.forEach(i => mark(i, ''));
+    if (provisional.length && sPos != null) sPos -= provisional.length;
+    provisional = [];
+  }
+  function sessionFollow(h) {
+    if (lastNoteT != null && h.t - lastNoteT >= RULES.break * 1000) {  // a break: that go is over
+      endAttempt(); lostBuf = []; provisional = [];
+      if (loopSel) { sPos = loopSel[0]; near = sPos; }  // with a loop, the next go starts at its top
+    }
+    lastNoteT = h.t;
+    if (sPos != null && sPos < E.length && matches(E[sPos], h)) {
+      sRight(sPos, h); near = sPos; sPos++; lostBuf = []; provisional = []; afterStep(); return;
+    }
+    if (attempt && sPos > 0 && attempt.lastE === sPos - 1 && matches(E[sPos - 1], h)) return;  // the same note again
+    if (attempt && sPos != null && sPos + 1 < E.length && matches(E[sPos + 1], h)) {
+      mark(sPos, 'miss'); attempt.missed++; say(`Bar ${E[sPos].bar}: missed ${E[sPos].pitches.map(nameOf).join('-')}`, true);
+      sRight(sPos + 1, h); near = sPos + 1; sPos += 2; lostBuf = []; provisional = []; afterStep(); return;
+    }
+    lostBuf.push(h); if (lostBuf.length > RULES.look) lostBuf.shift();
+    const k = lostBuf.length === RULES.look ? locate(lostBuf) : null;
+    if (k != null) {  // found: a jump (or the start)
+      undoProvisional(); endAttempt();
+      const buf = lostBuf; lostBuf = [];
+      buf.forEach((x, j) => sRight(k + j, x));
+      near = k + buf.length - 1; sPos = k + buf.length; afterStep(); return;
+    }
+    if (attempt && sPos != null && sPos < E.length) {  // for now, a wrong note in place of the written one
+      mark(sPos, 'bad'); attempt.wrong++; provisional.push(sPos);
+      const heard = h.pitch != null ? nameOf(h.pitch) : (h.pcs || []).slice(0, 3).map(k => NAMES[k]).join('-');
+      say(`Bar ${E[sPos].bar}: the score has ${E[sPos].pitches.map(nameOf).join('-')}, heard ${heard}`, true);
+      sPos++; cursor(sPos);
+    }
+    if (provisional.length >= RULES.look) {  // nothing fits any more: they've stopped playing from the score
+      undoProvisional(); endAttempt(); sPos = null; cursor(E.length);
+    }
+  }
+  function afterStep() {
+    if (loopSel && attempt && attempt.from >= loopSel[0] && attempt.from <= loopSel[1] && sPos > loopSel[1]) {  // round the loop: how that went, then from the top
+      endAttempt(); sPos = loopSel[0]; near = sPos;
+      if ($('countin').checked && !clickOn) countIn(ac.currentTime + beatSec());
+    } else if (sPos >= E.length) { endAttempt(); sPos = null; }
+    cursor(sPos == null ? E.length : sPos);
+    if (view === 'lane') drawLane();
+  }
+  function jac(a, b) { const i = Math.max(0, Math.min(a[1], b[1]) - Math.max(a[0], b[0]) + 1); return i / ((a[1] - a[0] + 1) + (b[1] - b[0] + 1) - i); }
+  function advice(at) {  // practice.tempo_advice
+    const last = at.slice(-RULES.streak); if (last.length < RULES.streak) return null;
+    const now = Math.round(100 * (last[last.length - 1].tempo || scale));
+    if (last.every(a => a.clean)) return {kind: 'faster', to: Math.max(round5(now * (1 + RULES.up)), round5(now) + 5), from: now};
+    if (!last.some(a => a.clean)) return {kind: 'slower', to: Math.max(20, Math.min(round5(now * (1 - RULES.down)), round5(now) - 5)), from: now};
+    return null;
+  }
+  function endAttempt() {
+    const a = attempt; attempt = null; streak = 0;
+    if (!a || a.right + a.wrong < RULES.look) return;
+    a.clean = !a.wrong && !a.missed && !a.stops;
+    a.tempo = a.lastT > a.firstT && E[a.lastE].t > E[a.firstE].t ? (E[a.lastE].t - E[a.firstE].t) / (a.lastT - a.firstT) : null;
+    let p = null, best = 0;
+    live.forEach(q => { const j = jac([a.from, a.to], q.core); if (j > best) { best = j; p = q; } });
+    if (!p || best < RULES.same) { p = {at: []}; live.push(p); }
+    p.at.push(a);
+    const med = xs => { const s = [...xs].sort((x, y) => x - y); return s[(s.length - 1) >> 1]; };
+    p.core = [med(p.at.map(x => x.from)), med(p.at.map(x => x.to))];
+    live.forEach(q => { q.now = q === p; });
+    let inRow = 0; for (let j = p.at.length - 1; j >= 0 && p.at[j].clean; j--) inRow++;
+    const faults = [a.wrong && `${a.wrong} wrong`, a.missed && `${a.missed} missed`, a.stops && `${a.stops} stop${a.stops > 1 ? 's' : ''}`].filter(Boolean).join(', ');
+    const adv = advice(p.at);
+    let text = `${span(E[p.core[0]].bar, E[p.core[1]].bar)}, ${ordinal(p.at.length)} time: ` +
+               (a.clean ? `clean${inRow > 1 ? ` (${inRow} in a row)` : ''}.` : faults + '.');
+    if (adv) text += adv.kind === 'faster' ? ` Clean ${RULES.streak} times in a row: try ${adv.to}%.` : ` Try it slower, about ${adv.to}%.`;
+    lastCue = 0; say(text, !a.clean);
+    renderLive();
+  }
+  function renderLive() {
+    const ul = $('live'); ul.textContent = '';
+    live.forEach(p => {
+      const li = el('li', `${span(E[p.core[0]].bar, E[p.core[1]].bar)} · ${p.at.length}× `); if (p.now) li.className = 'now';
+      p.at.slice(-6).forEach(a => li.append(el('span', a.clean ? '✓' : '✗', a.clean ? 'ok' : 'no')));
+      ul.append(li);
+    });
   }
 
   async function start() {
@@ -313,7 +484,10 @@
     await ac.resume();
     scale = Number($('speed').value) / 100;
     played = []; pos = 0; streak = 0; offsets = []; fluxHist = []; rmsHist = []; noise = []; open = null; curPitch = null; clickTimes = [];
-    E.forEach((_, i) => mark(i, '')); cursor(0);
+    E.forEach((_, i) => mark(i, '')); drawMap(null);
+    loopSel = mode === 'session' ? loopRange() : null;
+    sPos = loopSel ? loopSel[0] : null; near = sPos || 0; lostBuf = []; provisional = []; attempt = null; live = []; lastNoteT = null;
+    renderLive(); cursor(mode === 'session' ? (sPos == null ? E.length : sPos) : 0);
     const beat = 60 / (TEMPO * scale) * (4 / BEAT_TYPE);
     // with a count-in, the take starts on the beat after it; without one, straight away (the mic is already open)
     const lead = $('countin').checked || $('click').checked ? 0.4 + BEATS * beat : 0.15;
@@ -322,11 +496,14 @@
     clickStart = clickOn || $('countin').checked ? 0 : null;
     nextClick = ac.currentTime + 0.4; beatN = 0;
     running = true; lastHeardAt = 0;
-    go.textContent = 'Stop and see the report'; go.classList.remove('primary');
+    go.textContent = mode === 'session' ? 'Finish and see the report' : 'Stop and see the report'; go.classList.remove('primary');
     cue.classList.remove('bad');
-    cue.textContent = $('countin').checked || $('click').checked ? 'Count in…' : 'Listening… play from the beginning.';
+    cue.textContent = $('countin').checked || $('click').checked ? 'Count in…' :
+      mode === 'session' ? (loopSel ? `Listening… play from bar ${E[loopSel[0]].bar}.` : 'Listening… play any part.') : 'Listening… play from the beginning.';
+    let saved = performance.now();
     timer = setInterval(() => {
       frame();
+      if (mode === 'session' && performance.now() - saved > 10000) { saved = performance.now(); keep(); }
       if (clickStart != null) scheduleClicks();
       if (ac.currentTime - takeStart >= 0 && cue.textContent === 'Count in…') cue.textContent = 'Play!';
     }, 12);
@@ -335,8 +512,9 @@
   async function stop() {
     if (!running) return;
     running = false; clearInterval(timer); closeNote();
-    go.textContent = 'Start a take'; go.classList.add('primary');
+    go.textContent = mode === 'session' ? 'Start practising' : 'Start a take'; go.classList.add('primary');
     if (!played.length) { cue.textContent = 'We didn\'t hear any notes. Check the level meter moves when you play.'; cue.classList.add('bad'); return; }
+    if (mode === 'session') { endAttempt(); keep(); return sendSession(); }
     cue.textContent = 'Working out how that went…'; cue.classList.remove('bad');
     const click = clickOn ? {start: 0, scale} : null;
     try {
@@ -379,6 +557,140 @@
     box.scrollIntoView({behavior: 'smooth', block: 'start'});
   }
 
+  // ---- a session's report: passages, the map of the bars, what to practise next, and since last time
+  function keep() {  // in this browser until the server has it, so closing the page doesn't lose the practice
+    try { localStorage.setItem(SAVE_KEY, JSON.stringify({played, loop: loopSel ? {from: loopSel[0], to: loopSel[1]} : null, scale, at: Date.now()})); } catch (e) {}
+  }
+  async function sendSession(saved) {
+    const body = saved || {played, loop: loopSel ? {from: loopSel[0], to: loopSel[1]} : null, scale};
+    cue.textContent = 'Working out how the session went…'; cue.classList.remove('bad');
+    try {
+      const r = await fetch(SESSION_URL, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      const data = await r.json();
+      if (r.ok || r.status === 400) { try { localStorage.removeItem(SAVE_KEY); } catch (e) {} }
+      if (!r.ok) { cue.textContent = data.error || 'That session couldn\'t be judged.'; cue.classList.add('bad'); return; }
+      showSession(data.report);
+    } catch (err) { cue.textContent = 'The report couldn\'t be fetched. It\'s kept in this browser: reload the page to try again.'; cue.classList.add('bad'); }
+  }
+  const pct = x => x == null ? '–' : Math.round(x * 100) + '%';
+  const barList = bs => bs.length ? bs.join(', ') : '';
+  function showSession(r) {
+    E.forEach((_, i) => {
+      const m = (r.last_marks || {})[String(i)];
+      mark(i, !m ? '' : m.status === 'wrong' ? 'bad' : m.status === 'missed' ? 'miss' : m.timing ? 'off' : 'ok');
+    });
+    cursor(E.length); drawMap(r.map);
+    const box = $('report'); box.hidden = false; box.textContent = '';
+    box.append(el('h2', 'How this session went'));
+    const k = el('div', null, 'kpis');
+    const kpi = (v, label) => { const d = el('div'); d.append(el('b', v), el('span', label)); k.append(d); };
+    if (r.seconds < 60) kpi(String(r.seconds), 'seconds'); else kpi(String(r.minutes), 'minutes');
+    kpi(String(r.attempts), r.attempts === 1 ? 'attempt' : 'attempts');
+    kpi(String(r.passages.length), r.passages.length === 1 ? 'passage' : 'passages');
+    kpi(`${r.played_bars.length} of ${r.of_bars}`, 'bars played');
+    if (r.off_score) kpi(String(r.off_score), 'notes not in the score (tuning, warming up)');
+    box.append(k);
+    const s = r.since;
+    if (s) {
+      const bits = [];
+      if (s.better.length) bits.push(`better than last time: bar ${barList(s.better)}`);
+      if (s.still.length) bits.push(`still with mistakes: bar ${barList(s.still)}`);
+      if (s.worse.length) bits.push(`not as clean as last time: bar ${barList(s.worse)}`);
+      s.passages.forEach(p => { if (p.now && p.then && p.now !== p.then) bits.push(`${span(p.from_bar, p.to_bar).toLowerCase()} clean at up to ${pct(p.now)} (last session ${pct(p.then)})`); });
+      if (bits.length) box.append(el('p', 'Since you last practised this: ' + bits.join('; ') + '.', 'help'));
+    }
+    box.append(el('h2', 'What to practise next'));
+    const ol = el('ol'); r.next.forEach(n => ol.append(el('li', n.text))); box.append(ol);
+    if (r.passages.length) {
+      box.append(el('h2', 'Each passage, first try to last'));
+      const t = el('table', null, 'passages'), head = el('tr');
+      ['Bars', 'Times', 'Right notes', 'Tempo', 'Clean', 'Next time'].forEach(h => head.append(el('th', h)));
+      t.append(el('thead')); t.tHead.append(head);
+      const tb = el('tbody');
+      r.passages.forEach(p => {
+        const tr = el('tr');
+        const adv = p.advice ? `${p.advice.kind === 'faster' ? 'faster' : 'slower'}: ${p.advice.to}%` : '–';
+        [span(p.from_bar, p.to_bar), String(p.times),
+         p.times > 1 ? `${pct(p.first.accuracy)} → ${pct(p.last.accuracy)}` : pct(p.last.accuracy),
+         p.times > 1 ? `${pct(p.first.tempo)} → ${pct(p.last.tempo)}` : pct(p.last.tempo),
+         `${p.clean_times} of ${p.times}` + (p.clean_streak > 1 ? ` (last ${p.clean_streak} in a row)` : ''), adv]
+          .forEach(v => tr.append(el('td', v)));
+        tb.append(tr);
+      });
+      t.append(tb); box.append(t);
+      box.append(el('p', 'Tempo is as you played it, against the written tempo. Each passage is the bars you played most of the times you went back to it.', 'help'));
+    }
+    cue.textContent = r.attempts ? `${r.attempts} attempt${r.attempts === 1 ? '' : 's'} at ${r.passages.length} passage${r.passages.length === 1 ? '' : 's'}. The report is below.` : 'The report is below.';
+    box.scrollIntoView({behavior: 'smooth', block: 'start'});
+  }
+
+  // ---- bars on the score: which drawn bar is which, the map of a session, the loop
+  const SVGNS = 'http://www.w3.org/2000/svg', measuresOf = {}, barOfMeasure = new Map();
+  E.forEach(e => e.ids.forEach(id => {
+    const n = document.getElementById(id), m = n && n.closest('g.measure');
+    if (!m) return;
+    (measuresOf[e.bar] = measuresOf[e.bar] || new Set()).add(m);
+    if (!barOfMeasure.has(m)) barOfMeasure.set(m, e.bar);
+  }));
+  function shade(m, cls, fill, op) {
+    const bb = m.getBBox(), r = document.createElementNS(SVGNS, 'rect');
+    r.setAttribute('class', cls); r.setAttribute('x', bb.x); r.setAttribute('y', bb.y);
+    r.setAttribute('width', bb.width); r.setAttribute('height', bb.height);
+    if (fill) { r.setAttribute('fill', fill); r.setAttribute('fill-opacity', op); }
+    m.insertBefore(r, m.firstChild);
+  }
+  function drawMap(map) {
+    document.querySelectorAll('.sheet rect.barmap').forEach(r => r.remove());
+    $('maplegend').hidden = !map;
+    if (!map) return;
+    const most = Math.max(1, ...Object.values(map).map(c => c.times));
+    const col = {clean: '#1a7f37', shaky: '#bf8700', mistakes: '#cf222e'};
+    Object.entries(map).forEach(([b, c]) => (measuresOf[b] || []).forEach(m => shade(m, 'barmap', col[c.last], (0.08 + 0.27 * c.times / most).toFixed(2))));
+  }
+  function drawLoop() {
+    document.querySelectorAll('.sheet rect.loopmark').forEach(r => r.remove());
+    const sel = loopRange();
+    if (sel && mode === 'session') new Set(E.slice(sel[0], sel[1] + 1).map(e => e.bar)).forEach(b => (measuresOf[b] || []).forEach(m => shade(m, 'loopmark')));
+    $('countinlabel').textContent = sel && mode === 'session' ? 'Count in each time round' : 'Count in a bar';
+    if (running && mode === 'session') { loopSel = sel; if (sel) { near = sel[0]; if (!attempt) { sPos = sel[0]; cursor(sPos); } } }
+  }
+  function setLoop(from, to) {
+    if (from && to && BAR_ORDER[to] < BAR_ORDER[from]) [from, to] = [to, from];
+    $('lfrom').value = from || ''; $('lto').value = from ? (to || from) : '';
+    drawLoop();
+  }
+  $('sheet').addEventListener('click', ev => {
+    if (mode !== 'session') return;
+    // the bar whose area holds the click (the blank between staff lines is part of the bar, though nothing's drawn there)
+    let b = null;
+    barOfMeasure.forEach((bar, m) => {
+      const r = m.getBoundingClientRect();
+      if (!b && ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top - 12 && ev.clientY <= r.bottom + 12) b = bar;
+    });
+    if (!b) return;
+    const f = $('lfrom').value, t = $('lto').value;
+    if (f && f === t && b !== f) setLoop(f, b); else setLoop(b, b);  // a second click makes it a passage
+  });
+  $('lfrom').addEventListener('change', () => setLoop($('lfrom').value, $('lto').value));
+  $('lto').addEventListener('change', () => setLoop($('lfrom').value || $('lto').value, $('lto').value));
+  $('lclear').addEventListener('click', () => setLoop('', ''));
+
+  function setMode(m) {
+    if (running) return;
+    mode = m; document.body.classList.toggle('session-mode', m === 'session');
+    document.querySelectorAll('#modeseg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === m)));
+    $('loopbox').hidden = $('livebox').hidden = m !== 'session';
+    go.textContent = m === 'session' ? 'Start practising' : 'Start a take';
+    $('modehelp').textContent = m === 'session'
+      ? 'Play any part: go back, repeat a few bars, skip ahead, stop and think. It finds where you are and, after each go at a passage, says how it went. Loop a passage to work on it. Finish to see how every passage came along.'
+      : 'Play from the beginning, as far as you get. The report is on the whole take.';
+    cue.classList.remove('bad');
+    cue.textContent = m === 'session' ? 'Press “Start practising”, then play any part.' : 'Press “Start a take”, then play from the beginning.';
+    drawLoop();
+    try { history.replaceState(null, '', location.pathname + '?mode=' + m); } catch (e) {}
+  }
+  document.querySelectorAll('#modeseg button').forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
+
   // ---- the note lane: what's coming on the right, pitch up the side
   function drawLane() {
     const c = $('lane'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
@@ -387,7 +699,8 @@
     const css = getComputedStyle(document.documentElement);
     g.fillStyle = css.getPropertyValue('--surface'); g.fillRect(0, 0, w, h);
     const all = E.flatMap(e => e.pitches), lo = Math.min(...all) - 2, hi = Math.max(...all) + 2;
-    const at = E[Math.min(pos, E.length - 1)].t, px = 0.12, x0 = w * 0.25;  // 120 px a second
+    const here = mode === 'session' ? (sPos == null ? 0 : sPos) : pos;
+    const at = E[Math.min(here, E.length - 1)].t, px = 0.12, x0 = w * 0.25;  // 120 px a second
     g.strokeStyle = css.getPropertyValue('--line'); g.beginPath(); g.moveTo(x0, 0); g.lineTo(x0, h); g.stroke();
     const col = {'': css.getPropertyValue('--muted'), ok: '#1a7f37', bad: '#cf222e', miss: 'rgba(207,34,46,.45)', off: '#9a6700'};
     g.font = '11px system-ui';
@@ -405,15 +718,31 @@
   document.addEventListener('keydown', ev => {
     if (ev.code === 'Space' && !ev.target.closest('input,textarea,select,button,a')) { ev.preventDefault(); running ? stop() : start(); }
   });
-  $('speed').addEventListener('input', () => { $('speedv').textContent = $('speed').value + '% · ' + Math.round(TEMPO * $('speed').value / 100) + ' BPM'; });
+  $('speed').addEventListener('input', () => { if (running && mode === 'session') scale = Number($('speed').value) / 100; $('speedv').textContent = $('speed').value + '% · ' + Math.round(TEMPO * $('speed').value / 100) + ' BPM'; });
   $('speedv').textContent = '100% · ' + Math.round(TEMPO) + ' BPM';
-  document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('#viewseg button').forEach(b => b.addEventListener('click', () => {
     view = b.dataset.view;
-    document.querySelectorAll('.seg button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+    document.querySelectorAll('#viewseg button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
     $('sheet').hidden = view !== 'sheet'; $('lane').hidden = view !== 'lane';
     if (view === 'lane') drawLane(); else cursor(pos);
   }));
-  cursor(0);
+  setMode(mode);
+  cursor(mode === 'session' ? E.length : 0);
+  if (LAST && mode === 'session') drawMap(LAST.map);  // where the last session left the bars
+  // a session the page was closed on before it was judged: offer its report
+  try {
+    const saved = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+    if (saved && saved.played && saved.played.length) {
+      const box = $('report'); box.hidden = false; box.textContent = '';
+      box.append(el('h2', 'A session that wasn\'t finished'));
+      box.append(el('p', `You practised here on ${new Date(saved.at).toLocaleString()} and the page closed before the report.`, 'help'));
+      const b = el('button', 'See its report', 'btn primary'); b.type = 'button';
+      const d = el('button', 'Discard it', 'btn secondary'); d.type = 'button'; d.style.marginLeft = '8px';
+      b.addEventListener('click', () => { setMode('session'); sendSession(saved); });
+      d.addEventListener('click', () => { localStorage.removeItem(SAVE_KEY); box.hidden = true; });
+      box.append(b, d);
+    }
+  } catch (e) {}
 })();
 </script>
 {% endblock %}

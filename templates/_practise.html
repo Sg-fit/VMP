@@ -1,0 +1,48 @@
+{# Practice mode on an analysis (app._practice_panel): what to practise from it, before the report. #}
+<style>
+  .practise { margin: 28px 0 8px; padding: 18px 20px; border: 1px solid var(--line); border-radius: var(--r-card);
+              background: var(--surface); max-width: 56rem; }
+  .practise h2 { font-size: 1.2rem; margin: 0 0 6px; }
+  .practise h3 { font-size: 1rem; margin: 18px 0 6px; overflow-wrap: anywhere; }
+  .practise ul { margin: 6px 0 0; padding-left: 1.2em; }
+  .practise .sheetrow { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between;
+                        padding: 10px 0; border-top: 1px solid var(--line); }
+  .practise .sheetrow:first-of-type { border-top: 0; }
+  .practise form { margin: 0; }
+  .practise .chords { font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: .02em; }
+</style>
+<section class="practise" aria-labelledby="practise-h">
+  <h2 id="practise-h">Practise from this analysis</h2>
+  {% if practise.sheets %}
+  <p class="muted small" style="margin:0 0 6px">The sheet music it wrote down. The app listens while you play and
+    follows along: play it through, or work on passages and go back as often as you like.</p>
+  {% for sh in practise.sheets %}
+  <div class="sheetrow">
+    <div><b>{{ sh.track }}</b> <span class="muted">· {{ sh.part }}</span>
+      {% if sh.score and sh.todo %}<ul class="small">{% for t in sh.todo %}<li>{{ t }}</li>{% endfor %}</ul>{% endif %}</div>
+    {% if sh.score %}
+      <a class="btn primary" href="{{ url_for('practice_score_page', sid=sh.score.id) }}">Carry on practising →</a>
+    {% else %}
+      <form method="post" action="{{ url_for('practice_add') }}">
+        <input type="hidden" name="sheet" value="{{ job_id }}/{{ sh.file }}">
+        <input type="hidden" name="title" value="{{ sh.track }} · {{ sh.part }}">
+        <button class="btn primary" type="submit">Practise this sheet →</button>
+      </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="muted" style="margin:0">This analysis has no sheet music to practise from: it's written out for the bass
+    (or the lowest part) when the notes are clear enough. To practise from your own score,
+    <a href="{{ url_for('practice_page') }}">add it on the Practice page</a>.</p>
+  {% endif %}
+  {% for t in practise.tracks %}
+  <h3>{{ t.name }}</h3>
+  <p class="small" style="margin:0">{{ t.key or '' }}{% if t.tempo %} · {{ t.tempo|round|int }} BPM{% endif %}{% if t.meter %} · {{ t.meter }}{% endif %}</p>
+  {% if t.loops %}
+  <p class="small muted" style="margin:8px 0 2px">Chords that repeat in it, to play over or learn by heart:</p>
+  <ul class="small">{% for l in t.loops %}<li><span class="chords">{{ l.chords|join(' – ') }}</span>{% if l.key and l.key != t.key %} <span class="muted">(in {{ l.key }})</span>{% endif %}</li>{% endfor %}</ul>
+  {% endif %}
+  {% endfor %}
+  <p class="muted small" style="margin:14px 0 0">The full analysis is below. <a href="{{ url_for('practice_page') }}">All your scores →</a></p>
+</section>

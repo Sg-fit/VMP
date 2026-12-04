@@ -539,6 +539,7 @@
   <h2 class="style-h">Each track on its own</h2>
   {% endif %}
   {% if lessons is not none %}{% include "_learn.html" %}{% else %}
+  {% if practise %}{% include "_practise.html" %}{% endif %}
   <p class="muted small" style="margin:28px 0 0">Pro view: every number, chart and file. Underlined words explain
     themselves, and the <a href="{{ url_for('theory') }}">theory library</a> has them all.
     <a href="{{ request.path }}?view=learn">Learn from this track →</a></p>

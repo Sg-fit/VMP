@@ -125,6 +125,9 @@ def init(path):
                 settings TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS takes_by_score ON practice_takes(score_id, created);
         """)
+        # where a practice score came from, when it was an analysis's sheet music ("<job id>/<file>")
+        if "origin" not in [c[1] for c in db.execute("PRAGMA table_info(practice_scores)")]:
+            db.execute("ALTER TABLE practice_scores ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
 
 
 def _connect():
@@ -718,10 +721,20 @@ MAX_TAKES = 200          # per score: the oldest go first
 BROWSER_SCORE_DAYS = 7
 
 
-def add_practice_score(owner, sid, title, source):
+def add_practice_score(owner, sid, title, source, origin=""):
     with _connect() as db:
-        db.execute("INSERT INTO practice_scores (id, owner, title, source, created) VALUES (?, ?, ?, ?, ?)",
-                   (sid, owner, (title or "Score").strip()[:100] or "Score", source, time.time()))
+        db.execute("INSERT INTO practice_scores (id, owner, title, source, created, origin) VALUES (?, ?, ?, ?, ?, ?)",
+                   (sid, owner, (title or "Score").strip()[:100] or "Score", source, time.time(), origin or ""))
+
+
+def practice_from(owner, origins):
+    """{origin: score} for this owner's scores made from these analysis sheets (the newest of each)."""
+    if not owner or not origins:
+        return {}
+    with _connect() as db:
+        rows = db.execute(f"SELECT * FROM practice_scores WHERE owner = ? AND origin IN ({','.join('?' * len(origins))}) "
+                          "ORDER BY created", (owner, *origins)).fetchall()
+    return {r["origin"]: dict(r) for r in rows}
 
 
 def practice_count(owner):

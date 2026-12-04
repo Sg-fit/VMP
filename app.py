@@ -343,19 +343,20 @@ def inject_user():
             "here_without_view": here, "theory_index": lexicon.index()}
 
 
-VIEWS = ("pro", "learn")
+VIEWS = ("pro", "learn", "practice")
 
 
 def _view():
-    """Professional analysis or the educational view: ?view= on a link wins (so a teacher can send a Learn link),
-    else this browser's choice from the switch at the top, else Pro."""
+    """Professional analysis, the educational view, or practice first (the home page is your scores, an analysis
+    leads with what to practise from it): ?view= on a link wins (so a teacher can send a Learn link), else this
+    browser's choice from the switch at the top, else Pro."""
     v = request.args.get("view")
     return v if v in VIEWS else session.get("view") if session.get("view") in VIEWS else "pro"
 
 
 @app.post("/view")
 def set_view():
-    """The Pro / Learn switch at the top of every page."""
+    """The Pro / Learn / Practice switch at the top of every page."""
     v = request.form.get("view")
     if v in VIEWS:
         session["view"] = v
@@ -1237,6 +1238,13 @@ def form_page(error=None, code=200):
 
 @app.get("/")
 def index():
+    """The analyser; in Practice mode, your scores (the analyser is then at /analyse, in the menu)."""
+    return practice_page() if _view() == "practice" else form_page()
+
+
+@app.get("/analyse")
+def analyse():
+    """The analyser, whatever the mode."""
     return form_page()
 
 
@@ -1585,11 +1593,56 @@ def _analysis_sheets(u):
 
 @app.get("/practice")
 def practice_page():
-    """Practice a written song: your scores, and adding one."""
+    """Practice a written song: your scores, where you left off, and adding one."""
     owner = _practice_owner()
-    return render_template("practice_list.html", scores=accounts.practice_scores(owner) if owner else [],
+    scores = accounts.practice_scores(owner) if owner else []
+    recent = []  # the scores practised most recently, with what that time said to do next
+    for sc in [s for s in scores if s["last_take"]][:3]:
+        last = accounts.takes(sc["id"], limit=1)
+        if last:
+            r = last[0]["report"]
+            todo = r.get("next") if r.get("kind") == "session" else r.get("suggestions")
+            recent.append({"score": sc, "when": last[0]["created"], "kind": r.get("kind") or "take",
+                           "todo": [t["text"] for t in (todo or [])[:2]]})
+    return render_template("practice_list.html", scores=scores, recent=recent,
                            sheets=_analysis_sheets(current_user()), error=request.args.get("error"),
                            max_scores=accounts.MAX_PRACTICE_SCORES, keep_days=accounts.BROWSER_SCORE_DAYS)
+
+
+def _job_sheets(job_id):
+    """The sheet music an analysis made (MusicXML), by track: [{file, track}]."""
+    d = DATA_DIR / job_id / "output" / "sheets"
+    stems = {re.sub(r"[^\w.\-]+", "_", Path(r["file"]).stem): Path(r["file"]).stem for _, r in tracks_of(job_id)}
+    out = []
+    for f in sorted(d.glob("*.musicxml")) if d.is_dir() else []:
+        low = f.stem.endswith("_low_part")  # musicanalyze.export_sheets names them <track>_bass / <track>_low_part
+        stem = f.stem[:-len("_low_part")] if low else f.stem.removesuffix("_bass")
+        out.append({"file": f.name, "track": stems.get(stem, stem.replace("_", " ")),
+                    "part": "lowest part" if low else "bass"})
+    return out
+
+
+def _practice_panel(job_id):
+    """Practice mode on an analysis: its sheet music to practise (and the score you already practise from it, with
+    what to work on next), and each track's key, tempo, meter and chord loops to play over."""
+    owner = _practice_owner()
+    sheets = _job_sheets(job_id)
+    mine = accounts.practice_from(owner, [f"{job_id}/{sh['file']}" for sh in sheets])
+    for sh in sheets:
+        sc = mine.get(f"{job_id}/{sh['file']}")
+        sh["score"] = sc
+        if sc:
+            last = accounts.takes(sc["id"], limit=1)
+            r = last[0]["report"] if last else {}
+            todo = r.get("next") if r.get("kind") == "session" else r.get("suggestions")
+            sh["todo"] = [t["text"] for t in (todo or [])[:2]]
+    tracks = []
+    for _, r in tracks_of(job_id):
+        loops = [{"chords": l["chords"], "key": l.get("key") or r.get("key")} for l in r.get("loops") or []
+                 if len(l.get("chords") or []) >= 2][:4]
+        tracks.append({"name": Path(r["file"]).stem, "key": r.get("key"), "tempo": r.get("tempo_bpm"),
+                       "meter": (r.get("meter") or {}).get("label"), "loops": loops})
+    return {"sheets": sheets, "tracks": tracks}
 
 
 @app.post("/practice")
@@ -1608,14 +1661,17 @@ def practice_add():
                 raise practice.ScoreError("Choose a MusicXML (.musicxml, .xml, .mxl) or MIDI (.mid) file. For a PDF or a "
                                           "photo of sheet music, open it in MuseScore first and export MusicXML.")
             data, name, source = f.read(practice.MAX_SCORE_BYTES + 1), f.filename, "midi" if f.filename.lower().endswith((".mid", ".midi")) else "musicxml"
-        elif request.form.get("sheet") and u:
+            origin = ""
+        elif request.form.get("sheet"):
+            # an analysis's sheet music: anyone who can open the analysis (its owner, the browser that ran it, or
+            # anyone with the link to a demo or a shared one) can practise from it
             job, _, fname = request.form["sheet"].partition("/")
-            if not (JOB_ID.match(job) and accounts.owner_of(job) == u["id"] and re.match(r"^[\w\-. ]+\.musicxml$", fname)):
+            if not (JOB_ID.match(job) and re.match(r"^[\w\-. ]+\.musicxml$", fname)):
                 abort(404)
-            path = DATA_DIR / job / "output" / "sheets" / fname
+            path = get_job_dir(job) / "output" / "sheets" / fname
             if not path.is_file():
                 abort(404)
-            data, name, source = path.read_bytes(), fname, "analysis"
+            data, name, source, origin = path.read_bytes(), fname, "analysis", f"{job}/{fname}"
         else:
             raise practice.ScoreError("Choose a score file first.")
         xml = practice.to_musicxml(data, name)
@@ -1628,7 +1684,7 @@ def practice_add():
     (d / "score.musicxml").write_text(xml, encoding="utf-8")
     (d / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
     title = (request.form.get("title") or "").strip() or prepared["title"] or Path(name).stem.replace("_", " ")
-    accounts.add_practice_score(owner, sid, title, source)
+    accounts.add_practice_score(owner, sid, title, source, origin)
     return redirect(url_for("practice_score_page", sid=sid))
 
 
@@ -1636,12 +1692,20 @@ def practice_add():
 def practice_score_page(sid):
     """Practise one score: the music on screen, the microphone listening in this browser, a report after each take."""
     owner, sc, prepared, practice = _my_score(sid)
-    history = accounts.takes(sid, limit=20)
+    history = accounts.takes(sid, limit=40)
+    takes = [t for t in history if t["report"].get("kind") != "session"][:20]
+    sessions = [t for t in history if t["report"].get("kind") == "session"][:20]
+    mode = request.args.get("mode") if request.args.get("mode") in ("take", "session") else \
+        ("session" if history and history[0]["report"].get("kind") == "session" else "take")
     return render_template("practice.html", sc=sc, prepared=prepared,
                            events=[{k: e[k] for k in ("t", "bar", "ids", "pitches", "dur")} for e in prepared["events"]],
-                           history=history, last=history[0]["report"] if history else None,
+                           takes=takes, sessions=sessions, mode=mode,
+                           last=history[0]["report"] if history else None,
                            rules={"chord": practice.CHORD_MATCH, "timing": practice.TIMING_MS,
-                                  "tuning": practice.TUNING_CENTS})
+                                  "tuning": practice.TUNING_CENTS, "look": practice.LOOK_JUMP,
+                                  "break": practice.BREAK_SEC, "stop": practice.STOP_SEC,
+                                  "same": practice.SAME_PASSAGE, "streak": practice.CLEAN_STREAK,
+                                  "up": practice.SPEED_UP, "down": practice.SLOW_DOWN})
 
 
 @app.post("/practice/<sid>/takes")
@@ -1649,14 +1713,7 @@ def practice_take(sid):
     """One take, as heard in the browser -> the report (and it's kept with the score's takes)."""
     owner, sc, prepared, practice = _my_score(sid)
     body = request.get_json(silent=True) or {}
-    played = body.get("played") if isinstance(body.get("played"), list) else []
-    clean = []
-    for p in played[:practice.MAX_PLAYED]:
-        if not isinstance(p, dict) or not isinstance(p.get("t"), (int, float)):
-            continue
-        pitch = p.get("pitch") if isinstance(p.get("pitch"), (int, float)) and 20 <= p["pitch"] <= 120 else None
-        pcs = [int(x) % 12 for x in (p.get("pcs") or [])[:12] if isinstance(x, (int, float))]
-        clean.append({"t": float(p["t"]), "pitch": pitch, "pcs": pcs})
+    clean = _heard(body.get("played"), practice.MAX_PLAYED)
     if not clean:
         return jsonify({"error": "We didn't hear any notes. Check the microphone level, then try again."}), 400
     click = body.get("click") if isinstance(body.get("click"), dict) else None
@@ -1664,11 +1721,45 @@ def practice_take(sid):
                       and 0.2 <= click["scale"] <= 2):
         click = None
     scale = body.get("scale") if isinstance(body.get("scale"), (int, float)) and 0.2 <= body["scale"] <= 2 else 1.0
-    previous = [t["report"] for t in accounts.takes(sid, limit=5)]
+    previous = [t["report"] for t in accounts.takes(sid, limit=40) if t["report"].get("kind") != "session"][:5]
     report = practice.judge(prepared, clean, click=click, previous=previous)
     settings = {"click": bool(click), "scale": round(scale, 2), "notes_heard": len(clean)}
     keep = {k: v for k, v in report.items() if k != "marks"}
     tid = accounts.add_take(sid, settings, keep)
+    return jsonify({"take": tid, "report": report})
+
+
+def _heard(played, limit):
+    """What the browser says it heard, checked: [{t, pitch or None, pcs}]."""
+    clean = []
+    for p in played[:limit] if isinstance(played, list) else []:
+        if not isinstance(p, dict) or not isinstance(p.get("t"), (int, float)):
+            continue
+        pitch = p.get("pitch") if isinstance(p.get("pitch"), (int, float)) and 20 <= p["pitch"] <= 120 else None
+        pcs = [int(x) % 12 for x in (p.get("pcs") or [])[:12] if isinstance(x, (int, float))]
+        clean.append({"t": float(p["t"]), "pitch": pitch, "pcs": pcs})
+    return clean
+
+
+@app.post("/practice/<sid>/sessions")
+def practice_session(sid):
+    """A session of working on passages, as heard in the browser -> the report (kept with the score's history).
+    Also what the browser sends when the page is closed mid-session, so the practice isn't lost."""
+    owner, sc, prepared, practice = _my_score(sid)
+    body = request.get_json(silent=True) or {}
+    played = _heard(body.get("played"), practice.MAX_SESSION_PLAYED)
+    if not played:
+        return jsonify({"error": "We didn't hear any notes. Check the microphone level, then try again."}), 400
+    n = len(prepared["events"])
+    loop = body.get("loop") if isinstance(body.get("loop"), dict) else None
+    loop = (loop["from"], loop["to"]) if loop and all(isinstance(loop.get(k), int) for k in ("from", "to")) \
+        and 0 <= loop["from"] <= loop["to"] < n else None
+    scale = body.get("scale") if isinstance(body.get("scale"), (int, float)) and 0.2 <= body["scale"] <= 2 else 1.0
+    previous = [dict(t["report"], created=t["created"]) for t in accounts.takes(sid, limit=10)]
+    report = practice.session(prepared, played, loop=loop, scale=scale, previous=previous)
+    keep = {k: v for k, v in report.items() if k not in ("marks", "last_marks")}
+    tid = accounts.add_take(sid, {"kind": "session", "scale": round(scale, 2), "loop": list(loop) if loop else None,
+                                  "notes_heard": len(played)}, keep)
     return jsonify({"take": tid, "report": report})
 
 
@@ -1952,7 +2043,7 @@ def tab_tracks(report_html, focus=None):
 def job(job_id):
     d = get_job_dir(job_id)
     s = read_status(d)
-    report_html, midi_files, lessons, explore = None, [], None, []
+    report_html, midi_files, lessons, explore, practise = None, [], None, [], None
     if s.get("state") == "done" and s.get("mode") == "tags":
         report_md = (d / "output" / "tags_report.md").read_text(encoding="utf-8")
         report_html = markdown.markdown(report_md, extensions=["tables", "fenced_code", "md_in_html"])
@@ -1978,6 +2069,8 @@ def job(job_id):
         if _view() == "learn":  # the educational view, built from the same results (nothing is re-analysed)
             lessons = learn.lesson([r for _, r in tracks_of(job_id)])
             report_html = ""
+        elif _view() == "practice":  # practice first: what to practise from it, then the report as usual
+            practise = _practice_panel(job_id)
         midi_dir = d / "output" / "midi"
         midi_files = sorted(p.name for p in midi_dir.glob("*.mid")) if midi_dir.is_dir() else []
     u, owner = current_user(), accounts.owner_of(job_id)
@@ -2008,6 +2101,7 @@ def job(job_id):
                            projects=accounts.projects(u["id"]) if meta else [],
                            expires=(s.get("created") or s.get("updated") or time.time()) + JOB_TTL_HOURS * 3600,
                            fields=accounts.CORRECTABLE, corrected=request.args.get("corrected"), lessons=lessons,
+                           practise=practise,
                            explore=explore, parts=parts, hidden=accounts.hidden_parts(u["id"]) if u else None,
                            post=accounts.post_for_job(job_id),
                            my_recordings=accounts.recordings(u["id"]) if meta else [])

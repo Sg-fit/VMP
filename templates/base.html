@@ -260,21 +260,28 @@
 <header class="bar"><div class="bar-in">
   <a class="brand" href="{{ url_for('index') }}" aria-label="Music Inspiration Analyzer, home"><span class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     <span class="name">Music Inspiration Analyzer</span></a>
-  <form class="viewswitch" method="post" action="{{ url_for('set_view') }}" aria-label="Pro analysis or Learn view">
+  <form class="viewswitch" method="post" action="{{ url_for('set_view') }}" aria-label="Pro analysis, Learn view or Practice">
     <input type="hidden" name="next" value="{{ here_without_view }}">
     <button type="submit" name="view" value="pro" aria-pressed="{{ 'true' if view == 'pro' else 'false' }}"
             title="Every number, chart and file">Pro</button>
     <button type="submit" name="view" value="learn" aria-pressed="{{ 'true' if view == 'learn' else 'false' }}"
             title="The patterns in your music, explained, with examples">Learn</button>
+    <button type="submit" name="view" value="practice" aria-pressed="{{ 'true' if view == 'practice' else 'false' }}"
+            title="Practise a written song: the app listens, follows the score and says what to work on">Practice</button>
   </form>
-  {% macro navlink(endpoint, label, cls='') %}<a href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}>{{ label }}</a>{% endmacro %}
+  {% macro navlink(endpoint, label, cls='', also='') %}<a href="{{ url_for(endpoint) }}"{% if request.endpoint in (endpoint, also) %} aria-current="page"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}>{{ label }}</a>{% endmacro %}
   <button type="button" class="menu-btn" aria-expanded="false" aria-controls="sitenav"><i aria-hidden="true"></i>Menu</button>
   <nav id="sitenav" aria-label="Site">
-    {{ navlink('index', 'Analyse') }}
+    {% if view == 'practice' %}{# practice first: the home page is your scores, the analyser has its own address #}
+      {{ navlink('practice_page', 'Practice', also='index') }}
+      {{ navlink('analyse', 'Analyse') }}
+    {% else %}
+      {{ navlink('index', 'Analyse', also='analyse') }}
+    {% endif %}
     {% if user %}{{ navlink('recordings_page', 'Recordings') }}{% else %}{{ navlink('recorder', 'Record') }}{% endif %}
     {{ navlink('style_page', 'Your style') }}
     {{ navlink('find', 'Find music') }}
-    {{ navlink('practice_page', 'Practice') }}
+    {% if view != 'practice' %}{{ navlink('practice_page', 'Practice') }}{% endif %}
     {{ navlink('theory', 'Theory') }}
     {{ navlink('community', 'Community') }}
     {% if user %}

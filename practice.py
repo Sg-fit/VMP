@@ -46,6 +46,18 @@ HESITATION_SEC = 0.25    # extra time before a note that's heard as a hesitation
 HESITATION_SHARE = 0.5   # ... and at least half again the gap the score asks for
 TEMPO_SHARE = 0.15       # a bar this much slower/faster than their own median tempo; well above measuring noise
 TEMPO_MIN_BARS = 3       # bars measured before "your usual pace" means anything (with two, the median is the mean)
+# Working on passages (session): the musician plays a stretch, goes back, repeats, moves on, starts anywhere.
+LOOK_JUMP = 4            # heard notes that must line up, one after another, before "you're now at bar N" is believed
+                         # anywhere in the score: one more than a restart needs, as the whole score is searched, not
+                         # just the stretch behind; four notes in a row rarely line up by chance outside a repeat
+BREAK_SEC = 3.0          # silence that ends an attempt even when the playing carries on afterwards: three times a
+                         # stop, long enough to be putting the instrument down or thinking, not a stumble
+SAME_PASSAGE = 0.5       # two attempts are at the same passage when they share at least half of what either covers
+MIN_ATTEMPT = LOOK_JUMP  # fewer notes than it takes to find your place isn't an attempt at a passage
+CLEAN_STREAK = 3         # the usual teacher's rule: clean three times in a row before going faster...
+SPEED_UP = 0.05          # ... by a small step (a few BPM, the usual metronome ladder)
+SLOW_DOWN = 0.10         # three in a row with mistakes: a bigger step down, to a speed where it can be clean
+MAX_SESSION_PLAYED = 12000  # heard notes in one session (about 20 minutes of steady playing)
 MAX_SCORE_BYTES = 3_000_000
 MAX_EVENTS = 4000        # written notes/chords in one score
 MAX_PLAYED = 6000        # heard notes in one take
@@ -391,15 +403,31 @@ def judge(prepared, played, click=None, previous=None):
     {"start": ms when beat 1 sounded, "scale": tempo as a share of the written one}. previous: earlier reports on
     the same score, newest first. -> marks per written note, totals, fluency, hard spots, progress, suggestions."""
     events = prepared["events"]
-    played = sorted((p for p in played if isinstance(p, dict) and isinstance(p.get("t"), (int, float))),
-                    key=lambda p: p["t"])[:MAX_PLAYED]
+    played = _clean_played(played, MAX_PLAYED)
     al = align(events, played)
-    marks = {}   # event index -> {"status", "dev", "cents", "heard"}
-    # walk the heard list back onto the played list (missed entries don't consume a heard note); placed: the heard
-    # notes that landed on the score (right or wrong), in order, with their written note and whether they restarted
-    pi = 0
-    placed = []
-    for h in al["heard"]:
+    marks, placed = _place(al["heard"], played)
+    reached = [e for e in marks]
+    counted = list(range(0, (max(reached) + 1) if reached else 0))
+    report = _measure(prepared, marks, placed, counted, al["restarts"],
+                      sum(1 for h in al["heard"] if h["kind"] == "extra"), click)
+    report["reached_bar"] = events[max(reached)]["bar"] if reached else None
+    report["complete"] = bool(reached) and max(reached) == len(events) - 1
+    report["progress"] = progress(report, previous or [])
+    report["suggestions"] = suggestions(report, events)
+    return report
+
+
+def _clean_played(played, limit):
+    return sorted((p for p in played if isinstance(p, dict) and isinstance(p.get("t"), (int, float))),
+                  key=lambda p: p["t"])[:limit]
+
+
+def _place(heard, played):
+    """Walk an alignment back onto the heard notes (missed entries don't use one up). -> marks {event index:
+    {"status", "heard"}}, placed: the heard notes that landed on the score (right or wrong), in order, as (heard
+    note, written note, whether it restarted)."""
+    marks, placed, pi = {}, [], 0
+    for h in heard:
         if h["kind"] == "missed":
             marks[h["event"]] = {"status": "missed"}
             continue
@@ -411,6 +439,15 @@ def judge(prepared, played, click=None, previous=None):
                     marks.pop(k)  # a fresh attempt from here: the new playing is what counts
             marks[h["event"]] = {"status": h["kind"], "heard": p}
             placed.append((p, h["event"], bool(h.get("restart"))))
+    return marks, placed
+
+
+def _measure(prepared, marks, placed, counted, restarts, extra_notes, click=None):
+    """Everything a stretch of playing shows, by the rules at the top: right notes, timing, tuning, tempo, stops and
+    hesitations, hard bars, and the marks for each written note. counted: the written notes it's judged on (the
+    whole stretch it covered, so a note skipped counts as missed). The same for a take and for each attempt in a
+    session, so the two always agree."""
+    events = prepared["events"]
     # timing: against the click, or against the line through the last few right notes
     devs = {}
     if click and click.get("scale"):
@@ -456,7 +493,8 @@ def judge(prepared, played, click=None, previous=None):
         if line and pts[-1][0] - pts[0][0] >= 400:  # at least a beat or so of written time to measure over
             bar_ratio[b] = line[0]
     whole = _fit([(events[e]["t"], p["t"]) for p, e, _ in placed if marks.get(e, {}).get("status") == "right"])
-    median_ratio = _median(list(bar_ratio.values())) or (whole[0] if whole else 1.0) or 1.0
+    measured_ratio = _median(list(bar_ratio.values())) or (whole[0] if whole and whole[0] > 0 else None)
+    median_ratio = measured_ratio or 1.0  # gaps are judged at the written tempo when theirs can't be measured
     # a bar's pace against their usual one: the median bar, which takes at least TEMPO_MIN_BARS to mean anything
     wandered = {b: r / median_ratio for b, r in bar_ratio.items() if abs(r / median_ratio - 1) > TEMPO_SHARE}         if len(bar_ratio) >= TEMPO_MIN_BARS else {}
     # stops and hesitations: the gap before each heard note on the score, against the written gap at their tempo
@@ -474,8 +512,6 @@ def judge(prepared, played, click=None, previous=None):
         elif extra >= HESITATION_SEC and extra * 1000 >= HESITATION_SHARE * written:
             hesitations.append({"bar": events[e1]["bar"], "event": e1, "sec": round(extra, 2)})
     # totals over the part they played
-    reached = [e for e in marks]
-    counted = [e for e in range(0, (max(reached) + 1) if reached else 0)]
     status = lambda e: marks.get(e, {}).get("status", "missed")
     right = sum(1 for e in counted if status(e) == "right")
     timed = [m["dev"] for m in marks.values() if "dev" in m]
@@ -493,31 +529,26 @@ def judge(prepared, played, click=None, previous=None):
         spots.setdefault(h["bar"], set()).add("hesitation")
     for b in wandered:
         spots.setdefault(b, set()).add("tempo")
-    for r in al["restarts"]:
+    for r in restarts:
         spots.setdefault(r["from_bar"], set()).add("restart")
     order = {b: i for i, b in enumerate(prepared.get("bars") or list(dict.fromkeys(e["bar"] for e in events)))}
     hard = sorted(spots, key=lambda b: order.get(b, 0))
-    report = {
+    return {
         "notes": len(counted), "right": right, "accuracy": round(right / len(counted), 3) if counted else None,
         "wrong": sum(1 for e in counted if status(e) == "wrong"), "missed": sum(1 for e in counted if status(e) == "missed"),
-        "extra": sum(1 for h in al["heard"] if h["kind"] == "extra"),
-        "reached_bar": events[max(reached)]["bar"] if reached else None, "of_bars": len(order),
-        "complete": bool(reached) and max(reached) == len(events) - 1,
+        "extra": extra_notes, "of_bars": len(order),
         "timing": {"spread_ms": round(_median([abs(d) for d in timed])) if timed else None,
                    "off": sum(1 for m in marks.values() if m.get("timing")), "measured": len(timed),
                    "click": bool(click)},
-        "tempo": {"share": round(1 / median_ratio, 3) if median_ratio else None,
+        "tempo": {"share": round(1 / measured_ratio, 3) if measured_ratio else None,
                   "wandered": [{"bar": b, "share": round(1 / r, 2)} for b, r in sorted(wandered.items(), key=lambda x: order.get(x[0], 0))]},
         "tuning": {"spread_cents": round(_median([abs(c) for c in cents])) if cents else None,
                    "off": sum(1 for c in cents if abs(c) > TUNING_CENTS), "measured": len(cents)},
-        "fluency": {"stops": stops, "restarts": [{k: r[k] for k in ("from_bar", "to_bar")} for r in al["restarts"]],
+        "fluency": {"stops": stops, "restarts": [{k: r[k] for k in ("from_bar", "to_bar")} for r in restarts],
                     "hesitations": hesitations},
         "hard_bars": [{"bar": b, "why": sorted(spots[b])} for b in hard],
         "marks": {str(e): {k: v for k, v in m.items() if k != "heard"} for e, m in marks.items()},
     }
-    report["progress"] = progress(report, previous or [])
-    report["suggestions"] = suggestions(report, events)
-    return report
 
 
 def progress(report, previous):
@@ -606,3 +637,384 @@ def summary(report):
         "timing": report["timing"], "tuning": report["tuning"], "tempo": report["tempo"],
         "fluency": {"stops": report["fluency"]["stops"], "restarts": report["fluency"]["restarts"],
                     "hesitations": report["fluency"]["hesitations"]}}
+
+
+# ---------------------------------------------------------------- working on passages (a session)
+def _index(events):
+    """Pitch class -> the written notes that have it: where a heard note could be, without trying every note."""
+    by_pc = {}
+    for k, e in enumerate(events):
+        for pc in {p % 12 for p in e["pitches"]}:
+            by_pc.setdefault(pc, []).append(k)
+    return by_pc
+
+
+def _candidates(events, by_pc, p):
+    pcs = set(p.get("pcs") or [])
+    if p.get("pitch") is not None:
+        pcs.add(int(round(p["pitch"])) % 12)
+    return sorted(k for k in {k for pc in pcs for k in by_pc.get(pc, [])} if matches(events[k], p))
+
+
+def follow(events, played, loop=None):
+    """A session's heard notes against the score, when the musician starts anywhere, goes back, skips ahead,
+    repeats a passage, stops for a while, or plays things that aren't in the score (tuning up, warming up).
+    -> [{"first", "last" (heard indexes, last exclusive), "heard": align()-style entries for played[first:last]}],
+    one per run: an unbroken stretch of following the score. Heard notes in no run were off the score.
+    loop: (first, last) written note of a passage being looped. On an equally good fit a place inside it wins; a
+    run that starts in it ends at its last note (each time round is an attempt); and when not following, a note
+    that fits its first note starts a run there: they said that's where they'd start.
+
+    align()'s rules, plus:
+    - finding your place: a heard note is where you are when the heard notes after it carry on from there, LOOK_JUMP
+      in all; of several such places, the one inside the loop, then the one nearest where you last were, wins.
+      The run is then followed backwards too, by the same rules, so an attempt that began with a mistake (before
+      four notes in a row lined up) still starts where it began;
+    - a jump: a heard note that doesn't fit the next written note may be a jump anywhere (believed by the same rule);
+      it competes with align()'s readings (wrong, extra, missed) on how much it explains, and starts a new run;
+    - a break: BREAK_SEC of silence ends a run, even when the playing then carries on from the same place;
+    - leaving the score: LOOK_JUMP heard notes in a row that no reading carries on from end the run before them;
+      they were off the score, not wrong;
+    - a run is bounded by notes that fit: it begins at its first and ends at its last. A note at either edge that
+      nothing carries on from (a note tried before starting, one played after finishing) can't be told from a
+      mistake, so it isn't counted as one: a run's mistakes are the ones with playing that fits on both sides."""
+    by_pc = _index(events)
+    inside = (lambda k: loop[0] <= k <= loop[1]) if loop else (lambda k: False)
+    runs, i, floor, near, target = [], 0, 0, (loop[0] if loop else 0), None
+    while i < len(played):
+        if target is not None:
+            k, target = target, None
+        elif loop and matches(events[loop[0]], played[i]):
+            k = loop[0]  # with a loop set, they've said where they'll start: no need to prove it
+        else:
+            found = _find(events, by_pc, played, i, near, inside)
+            if found is None:
+                i += 1
+                continue
+            k = found[1]
+        heard = [{"kind": "right", "event": k}]
+        end, nxt, pos, target = _track(events, by_pc, played, i + 1, k + 1, heard, near, inside, jumps=True,
+                                       stop_after=loop[1] if loop and inside(k) else None)
+        first = i
+        if i > floor and k > 0 and played[i]["t"] - played[i - 1]["t"] < BREAK_SEC * 1000:
+            # backwards from where you were found: written notes k-1, k-2, ... against the heard notes before
+            back_events = events[k - 1::-1]
+            back_played = [dict(p, t=-p["t"]) for p in reversed(played[floor:i])]
+            back = []
+            used, _, _, _ = _track(back_events, _index(back_events), back_played, 0, 0, back, 0, lambda j: False,
+                                   jumps=False)
+            while back and back[-1]["kind"] == "extra":  # notes before the first that fits: not part of it
+                back.pop()
+                used -= 1
+            heard = [dict(h, event=None if h["event"] is None else k - 1 - h["event"]) for h in reversed(back)] + heard
+            first = i - used
+        runs.append({"first": first, "last": end, "heard": heard})
+        floor, i, near = end, nxt, max(0, pos - 1)
+    for r in runs:  # a run that ends on notes nothing followed: those were off the score too
+        while r["heard"] and r["heard"][-1]["kind"] == "extra":
+            r["heard"].pop()
+            r["last"] -= 1
+    return runs
+
+
+def _find(events, by_pc, played, i, near, inside):
+    """Where heard note i is in the score, if the notes after it say so: ((carried, in loop, -distance), written
+    note) or None."""
+    left = len(played) - i
+    best = None
+    for k in _candidates(events, by_pc, played[i]):
+        got = 1 + _carries_on(events, played, k + 1, i + 1, LOOK_JUMP - 1)
+        if got >= min(LOOK_JUMP, left) and left >= 2:
+            key = (got, inside(k), -abs(k - near))
+            if best is None or key > best[0]:
+                best = (key, k)
+    return best
+
+
+def _track(events, by_pc, played, i, pos, heard, near, inside, jumps, stop_after=None):
+    """Follow on from heard note i, expecting written note pos, adding to heard, until the run ends: a break, the
+    end of the score (or of the loop it started in: stop_after), leaving the score, or (when jumps) a jump.
+    -> (where the run ended (heard note, exclusive), the heard note to go on from, the next written note, the
+    written note jumped to or None). The two differ when notes before a jump fitted nothing: in neither run."""
+    n, unsure = len(events), []
+    while i < len(played):
+        p = played[i]
+        if i > 0 and p["t"] - played[i - 1]["t"] >= BREAK_SEC * 1000:
+            break
+        if pos >= n or (stop_after is not None and pos > stop_after):
+            break
+        if matches(events[pos], p):
+            heard.append({"kind": "right", "event": pos})
+            pos, unsure, i = pos + 1, [], i + 1
+            continue
+        left = len(played) - i
+        again = pos > 0 and matches(events[pos - 1], p) and heard and heard[-1]["kind"] == "right"             and heard[-1]["event"] == pos - 1
+        options = [(_carries_on(events, played, pos + 1, i + 1, LOOK_JUMP), 3, 0, "wrong", pos),
+                   (_carries_on(events, played, pos, i + 1, LOOK_JUMP), 4 if again else 2, 0, "extra", pos)]
+        for k in (pos + 1, pos + 2):
+            if k < n and matches(events[k], p):
+                got = 1 + _carries_on(events, played, k + 1, i + 1, LOOK_JUMP)
+                if got >= min(LOOK, left):
+                    options.append((got, 1, -k, "missed", k))
+        if jumps:
+            jump = _find(events, by_pc, played, i, pos - 1, inside)
+            if jump and jump[1] not in (pos, pos + 1, pos + 2):
+                options.append((jump[0][0], 0, 0, "jump", jump[1]))
+        got, _, _, kind, k = max(options)
+        if kind == "jump":
+            if unsure:  # notes before the jump that nothing fitted: not part of either run
+                at, keep, back = unsure[0]
+                del heard[keep:]
+                return at, i, back, k
+            return i, i, pos, k
+        if got == 0 and kind in ("wrong", "extra"):  # nothing after it fits from here: maybe off the score
+            unsure.append((i, len(heard), pos))
+            if len(unsure) >= LOOK_JUMP:
+                at, keep, back = unsure[0]
+                del heard[keep:]
+                return at, at, back, None
+        else:
+            unsure = []
+        if kind == "wrong":
+            heard.append({"kind": "wrong", "event": pos})
+            pos += 1
+        elif kind == "extra":
+            heard.append({"kind": "extra", "event": None})
+        else:  # missed
+            heard += [{"kind": "missed", "event": j} for j in range(pos, k)]
+            heard.append({"kind": "right", "event": k})
+            pos = k + 1
+        i += 1
+    if unsure:  # the run ends with notes nothing after them fits: it ended at the last note that did
+        at, keep, back = unsure[0]
+        del heard[keep:]
+        return at, at, back, None
+    return i, i, pos, None
+
+
+def _bar_state(why):
+    """A bar's state from what an attempt showed there: mistakes (wrong or missed notes, a stop, a restart), shaky
+    (right notes, but a hesitation, off the beat, or the tempo wandered), else clean."""
+    if why & {"notes", "stop", "restart"}:
+        return "mistakes"
+    return "shaky" if why else "clean"
+
+
+def _jaccard(a, b):
+    lo, hi = max(a[0], b[0]), min(a[1], b[1])
+    inter = max(0, hi - lo + 1)
+    return inter / ((a[1] - a[0] + 1) + (b[1] - b[0] + 1) - inter)
+
+
+def _round5(pct):
+    return int(5 * round(pct / 5))
+
+
+def tempo_advice(attempts, scale=1.0):
+    """After CLEAN_STREAK attempts at a passage: all clean -> a little faster (SPEED_UP); none clean -> slower
+    (SLOW_DOWN); a mix -> stay. From the tempo they actually played the last one at (the set speed if it couldn't
+    be measured). -> {"kind": "faster"|"slower", "from", "to" (% of the written tempo)} or None. A suggestion only:
+    the speed is theirs to set."""
+    last = attempts[-CLEAN_STREAK:]
+    if len(last) < CLEAN_STREAK:
+        return None
+    now = round(100 * (last[-1].get("tempo") or scale))
+    if all(a["clean"] for a in last):
+        return {"kind": "faster", "from": now, "to": max(_round5(now * (1 + SPEED_UP)), _round5(now) + 5)}
+    if not any(a["clean"] for a in last):
+        return {"kind": "slower", "from": now, "to": max(20, min(_round5(now * (1 - SLOW_DOWN)), _round5(now) - 5))}
+    return None
+
+
+def session(prepared, played, loop=None, scale=1.0, previous=None):
+    """The report on a session of working on passages. played: as for judge(), the whole session. loop: (first,
+    last) written note of a passage they looped, or None. previous: earlier reports on this score (takes and
+    sessions), newest first. -> attempts grouped into passages (each attempt measured exactly as a take is), a map
+    of the bars (how often played, how they ended up), what to practise next, and what changed since last time."""
+    events = prepared["events"]
+    played = _clean_played(played, MAX_SESSION_PLAYED)
+    order = {b: i for i, b in enumerate(prepared.get("bars") or list(dict.fromkeys(e["bar"] for e in events)))}
+    runs = follow(events, played, loop)
+    attempts, on_score = [], 0
+    for r in runs:
+        notes = played[r["first"]:r["last"]]
+        marks, placed = _place(r["heard"], notes)
+        on_score += len(notes)
+        if len(placed) < MIN_ATTEMPT:
+            continue
+        lo, hi = min(marks), max(marks)
+        m = _measure(prepared, marks, placed, list(range(lo, hi + 1)), [],
+                     sum(1 for h in r["heard"] if h["kind"] == "extra"))
+        why = {h["bar"]: set(h["why"]) for h in m["hard_bars"]}
+        bars = {}
+        for e in range(lo, hi + 1):
+            bars.setdefault(events[e]["bar"], 0)
+            bars[events[e]["bar"]] += 1
+        attempts.append({
+            "from_event": lo, "to_event": hi, "from_bar": events[lo]["bar"], "to_bar": events[hi]["bar"],
+            "t0": notes[0]["t"], "t1": notes[-1]["t"], "notes": m["notes"], "right": m["right"],
+            "accuracy": m["accuracy"], "wrong": m["wrong"], "missed": m["missed"],
+            "stops": len(m["fluency"]["stops"]), "hesitations": len(m["fluency"]["hesitations"]),
+            "tempo": m["tempo"]["share"], "clean": not (m["wrong"] or m["missed"] or m["fluency"]["stops"]),
+            "bars": {b: _bar_state(why.get(b, set())) for b in bars}, "weight": bars,
+            "marks": m["marks"]})
+    # passages: attempts at mostly the same stretch, in the order first played
+    passages = []
+    for a in attempts:
+        span = (a["from_event"], a["to_event"])
+        best = max(passages, key=lambda ps: _jaccard(span, ps["core"]), default=None)
+        if best is None or _jaccard(span, best["core"]) < SAME_PASSAGE:
+            best = {"attempts": []}
+            passages.append(best)
+        best["attempts"].append(a)
+        best["core"] = (int(_median([x["from_event"] for x in best["attempts"]])),
+                        int(_median([x["to_event"] for x in best["attempts"]])))
+    out_passages = []
+    for ps in passages:
+        at = ps["attempts"]
+        lo, hi = ps["core"]
+        streak = 0
+        for a in reversed(at):
+            if not a["clean"]:
+                break
+            streak += 1
+        clean_tempos = [a["tempo"] for a in at if a["clean"] and a["tempo"]]
+        out_passages.append({
+            "from_bar": events[lo]["bar"], "to_bar": events[hi]["bar"], "from_event": lo, "to_event": hi,
+            "times": len(at), "sec": round(sum(a["t1"] - a["t0"] for a in at) / 1000, 1),
+            "first": {k: at[0][k] for k in ("accuracy", "tempo", "clean", "stops", "hesitations")},
+            "last": {k: at[-1][k] for k in ("accuracy", "tempo", "clean", "stops", "hesitations")},
+            "clean_streak": streak, "clean_times": sum(1 for a in at if a["clean"]),
+            "best_clean_tempo": max(clean_tempos) if clean_tempos else None,
+            "attempts": [{k: a[k] for k in ("from_bar", "to_bar", "accuracy", "tempo", "clean", "stops",
+                                            "hesitations", "wrong", "missed")} for a in at],
+            "advice": tempo_advice(at, scale)})
+    # the map: every bar played, how often, how long, and how it was the last time
+    bar_map = {}
+    for a in attempts:
+        dur = (a["t1"] - a["t0"]) / 1000
+        total = sum(a["weight"].values()) or 1
+        for b, state in a["bars"].items():
+            cell = bar_map.setdefault(b, {"times": 0, "sec": 0.0, "first": state, "last": state, "mistakes": 0})
+            cell["times"] += 1
+            cell["sec"] += dur * a["weight"][b] / total
+            cell["last"] = state
+            cell["mistakes"] += state == "mistakes"
+    for cell in bar_map.values():
+        cell["sec"] = round(cell["sec"], 1)
+    report = {
+        "kind": "session", "minutes": round((played[-1]["t"] - played[0]["t"]) / 60000, 1) if played else 0,
+        "seconds": round((played[-1]["t"] - played[0]["t"]) / 1000) if played else 0,
+        "heard": len(played), "off_score": len(played) - on_score, "attempts": len(attempts),
+        "passages": out_passages, "map": bar_map, "of_bars": len(order),
+        "played_bars": sorted(bar_map, key=lambda b: order.get(b, 0)),
+        "loop": {"from_bar": events[loop[0]]["bar"], "to_bar": events[loop[1]]["bar"]} if loop else None,
+        "marks": attempts[-1]["marks"] if attempts else {},
+        "last_marks": _last_marks(attempts)}
+    report["since"] = since(report, prepared, previous or [])
+    report["next"] = next_steps(report, prepared)
+    return report
+
+
+def _last_marks(attempts):
+    """Each written note as it was the last time it was played in the session."""
+    out = {}
+    for a in attempts:
+        out.update(a["marks"])
+    return out
+
+
+def bar_states(report, prepared):
+    """{bar: "clean"|"shaky"|"mistakes"} for the bars a report covered: how each ended a session, or how each went
+    in a take (the bars up to where it reached)."""
+    if report.get("kind") == "session":
+        return {b: c["last"] for b, c in (report.get("map") or {}).items()}
+    bars = prepared.get("bars") or []
+    reached = report.get("reached_bar")
+    if reached not in bars:
+        return {}
+    why = {h["bar"]: set(h["why"]) for h in report.get("hard_bars") or []}
+    return {b: _bar_state(why.get(b, set())) for b in bars[:bars.index(reached) + 1]}
+
+
+def since(report, prepared, previous):
+    """Against the last time this score was practised (a session or a take): bars that ended clean today but
+    didn't then, bars still with mistakes, bars that got worse; and for each passage worked on both times, the
+    fastest clean attempt then and now."""
+    if not previous:
+        return None
+    last = previous[0]
+    then, now = bar_states(last, prepared), bar_states(report, prepared)
+    rank = {"clean": 0, "shaky": 1, "mistakes": 2}
+    order = {b: i for i, b in enumerate(prepared.get("bars") or [])}
+    key = lambda b: order.get(b, 0)
+    both = [b for b in now if b in then]
+    out = {"when": last.get("created"), "kind": last.get("kind") or "take",
+           "better": sorted([b for b in both if rank[now[b]] < rank[then[b]]], key=key),
+           "still": sorted([b for b in both if now[b] == "mistakes" and then[b] == "mistakes"], key=key),
+           "worse": sorted([b for b in both if rank[now[b]] > rank[then[b]]], key=key), "passages": []}
+    for old in [r for r in previous if r.get("kind") == "session"][:1]:
+        for ps in report["passages"]:
+            match = max(old.get("passages") or [], default=None,
+                        key=lambda o: _jaccard((ps["from_event"], ps["to_event"]), (o["from_event"], o["to_event"])))
+            if match and _jaccard((ps["from_event"], ps["to_event"]), (match["from_event"], match["to_event"])) >= SAME_PASSAGE:
+                out["passages"].append({"from_bar": ps["from_bar"], "to_bar": ps["to_bar"],
+                                        "then": match.get("best_clean_tempo"), "now": ps["best_clean_tempo"],
+                                        "then_clean": match.get("clean_times", 0), "now_clean": ps["clean_times"]})
+    return out
+
+
+def _runs_of(bars, order):
+    """Bar labels in score order, grouped into runs of neighbours: [["5", "6"], ["9"]]."""
+    out = []
+    for b in sorted(bars, key=lambda b: order.get(b, 0)):
+        if out and order.get(b, -9) == order.get(out[-1][-1], -9) + 1:
+            out[-1].append(b)
+        else:
+            out.append([b])
+    return out
+
+
+def _span(run):
+    return f"bar {run[0]}" if len(run) == 1 else f"bars {run[0]}–{run[-1]}"
+
+
+def next_steps(report, prepared):
+    """What to practise next, most useful first: bars that still had mistakes the last time they were played (the
+    ones that had them most often first), with the passage's tempo advice; bars still shaky; bars not played at all
+    today; and when everything played ended clean, a run-through."""
+    order = {b: i for i, b in enumerate(prepared.get("bars") or [])}
+    m = report["map"]
+    out = []
+    bad = [b for b, c in m.items() if c["last"] == "mistakes"]
+    for run in sorted(_runs_of(bad, order), key=lambda r: -max(m[b]["mistakes"] for b in r))[:3]:
+        ps = next((p for p in report["passages"] if any(order.get(p["from_bar"], 0) <= order.get(b, 0) <= order.get(p["to_bar"], 0) for b in run)), None)
+        adv = ps and ps["advice"]
+        tip = (f" Try it at {adv['to']}% of the written tempo." if adv and adv["kind"] == "slower" else
+               " Slow it down until it's clean three times in a row.")
+        out.append({"kind": "mistakes", "bars": run,
+                    "text": f"{_span(run).capitalize()} still had mistakes the last time you played {'it' if len(run) == 1 else 'them'}.{tip}"})
+    for ps in report["passages"]:
+        adv = ps["advice"]
+        if adv and adv["kind"] == "faster":
+            out.append({"kind": "faster", "bars": [ps["from_bar"], ps["to_bar"]],
+                        "text": f"Bars {ps['from_bar']}–{ps['to_bar']} were clean {CLEAN_STREAK} times in a row at "
+                                f"{adv['from']}%. Next time, try {adv['to']}%."})
+    shaky = [b for b, c in m.items() if c["last"] == "shaky"]
+    for run in _runs_of(shaky, order)[:2]:
+        out.append({"kind": "shaky", "bars": run,
+                    "text": f"{_span(run).capitalize()}: the right notes, but not quite smooth yet (a hesitation or "
+                            f"off the beat). Play them with the click, starting a bar before."})
+    skipped = [b for b in prepared.get("bars") or [] if b not in m]
+    if m and skipped:
+        runs = _runs_of(skipped, order)
+        out.append({"kind": "skipped", "bars": skipped,
+                    "text": "Not played today: " + ", ".join(_span(r) for r in runs[:4])
+                            + (" and more" if len(runs) > 4 else "") + "."})
+    if m and not bad and not shaky:
+        out.append({"kind": "runthrough",
+                    "text": "Everything you played ended clean. Put it together: play it through as a run-through."})
+    if not m:
+        out.append({"kind": "none", "text": "We couldn't follow you in the score this time. Check the microphone "
+                                            "level moves when you play, and that this is the score you're playing."})
+    return out[:5]

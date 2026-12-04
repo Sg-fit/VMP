@@ -1029,6 +1029,24 @@ def web_checks(tmp, files):
               and r5["context"]["instruments"] == ["classical guitar", "lead vocals"]
               and r5["context"]["keys"] == ["guitar", "voice"]
               and "<sign>G</sign>" in sheet.text, str(r5.get("context")))
+        # Practice mode on an analysis: it leads with its sheet music to practise; practising it makes a score that
+        # the analysis then links back to; nobody who can't open the analysis can practise from it (NEGATIVE)
+        fname = "solo_guitar_blues_A_140bpm_low_part.musicxml"
+        before = browser.get(f"{base}/jobs/{job5}?view=practice", timeout=30).text
+        made = browser.post(base + "/practice", data={"sheet": f"{job5}/{fname}", "title": "blues low part"},
+                            allow_redirects=False, timeout=60)
+        after = browser.get(f"{base}/jobs/{job5}?view=practice", timeout=30).text
+        pro_view = browser.get(f"{base}/jobs/{job5}?view=pro", timeout=30).text
+        stranger = requests.post(base + "/practice", data={"sheet": f"{job5}/{fname}"}, allow_redirects=False, timeout=10)
+        check("web", "Practice mode on an analysis: it leads with the sheet music to practise; practising it makes "
+              "a score, and the analysis then offers to carry on with it; the Pro view "
+              "doesn't show it, and someone who can't open the analysis can't practise from it (NEGATIVE)",
+              "Practise from this analysis" in before and f'value="{job5}/{fname}"' in before
+              and "/practice/" in made.headers.get("Location", "") and "Carry on practising" in after
+              and made.headers.get("Location", "").rstrip("/").split("/")[-1] in after
+              and "Practise from this analysis" not in pro_view and stranger.status_code == 404,
+              f"made {made.status_code} {made.headers.get('Location', '')[:30]}, stranger {stranger.status_code}")
+        browser.post(base + made.headers.get("Location", "/practice/x") + "/delete", timeout=10)
         check("web", "a musician's analysis doesn't run the tag search",
               browser.get(f"{base}/jobs/{job5}/files/tags.json", timeout=10).status_code == 404)
         job6, s6, _, _ = run_job([files["guitar_blues"]], extra={"mode": "tags", "songs": "Portishead - Roads"})
@@ -3173,10 +3191,116 @@ def practice_checks(tmp):
           pr["progress"]["cleaner"] == ["1"] and pr["progress"]["accuracy"] > 0 and pr_same["progress"]["cleaner"] == []
           and pr_same["progress"]["still"] == ["1"] and pr_same["progress"]["accuracy"] == 0
           and any(s["kind"] == "progress" for s in pr["suggestions"]), str(pr["progress"]))
+    one = P.judge(prep, take()[:1])
+    check("practice", "with a single note there's no tempo to measure, and none is claimed (NEGATIVE: not '100%')",
+          one["tempo"]["share"] is None and clean["tempo"]["share"] == 1.0, str(one["tempo"]))
+    practice_session_checks(P)
     svg = P._clean_svg('<svg><script>alert(1)</script><g onclick="x()"><a xlink:href="javascript:x()"><use xlink:href="#n"/></a></g></svg>')
     check("practice", "the drawn score can't run anything: scripts, event handlers and links out are removed, its own "
           "symbols kept (NEGATIVE)", "script" not in svg and "onclick" not in svg and "javascript" not in svg
           and 'xlink:href="#n"' in svg, svg)
+
+
+def practice_melody():
+    """An 8-bar practice score (4 quarter notes a bar at 120 BPM) whose bars are told apart by their notes: a fixed
+    pseudo-random tune on the white keys, the way a real melody is. -> prepared score (as practice.prepare gives)."""
+    import random as random_
+    rng = random_.Random(3)
+    scale = [60, 62, 64, 65, 67, 69, 71, 72, 74, 76]
+    tune = [rng.choice(scale) for _ in range(32)]
+    return {"events": [{"i": i, "t": i * 500, "bar": str(i // 4 + 1), "pitches": [m], "ids": [], "dur": 500}
+                       for i, m in enumerate(tune)], "bars": [str(b + 1) for b in range(8)]}
+
+
+def practice_session_checks(P):
+    """Working on passages: a session where the musician tunes up, loops a passage, moves on, repeats, and plays
+    it through, with the right answer known for each go (which bars, which mistakes), and the cases the rules must
+    not fire on: noodling just before a go isn't a mistake; notes that aren't in the score aren't attempts; a clean
+    passage at 80% has nothing to fix; a mix of clean and messy goes gets no tempo advice."""
+    prep = practice_melody()
+    ev = prep["events"]
+
+    def go(a, b, t0, scale=1.0, wrong=None, skip=None):
+        out = []
+        for k, i in enumerate(range(a, b + 1)):
+            if i == skip:
+                continue
+            p = ev[i]["pitches"][0] + (1 if i == wrong else 0)
+            out.append({"t": t0 + k * 500 / scale, "pitch": float(p), "pcs": [p % 12]})
+        return out
+    s, t = [], 1000
+
+    def add(notes, gap=4000):
+        nonlocal t
+        s.extend(notes)
+        t = notes[-1]["t"] + gap
+    add([{"t": t + k * 700, "pitch": 69.0, "pcs": [9]} for k in range(4)]                 # tuning up on A,
+        + [{"t": t + 2800 + k * 200, "pitch": float(61 + k), "pcs": [(61 + k) % 12]} for k in range(6)])  # a run
+    add(go(8, 15, t, wrong=10))          # bars 3-4, a wrong note in the third (before 4 in a row lined up)
+    for _ in range(3):
+        add(go(8, 15, t))                # ... then clean three times
+    add(go(16, 23, t, scale=0.8, skip=19))  # bars 5-6 at 80%, a note left out
+    add(go(16, 23, t, scale=0.8))
+    add(go(0, 31, t))                    # the whole tune through
+    r = P.session(prep, s)
+    ps = {(p["from_bar"], p["to_bar"]): p for p in r["passages"]}
+    a34, a56 = ps.get(("3", "4")), ps.get(("5", "6"))
+    check("practice", "a session: tuning up isn't in the score (10 notes); bars 3-4 played four times, the first with "
+          "a wrong note found even though it came before four notes in a row lined up, then clean three times in a "
+          "row -> try 5% faster; bars 5-6 twice at 80%, the first with a missed note; one run-through; the map has "
+          "every bar, the most-played bars played most",
+          r["off_score"] == 10 and r["attempts"] == 7 and a34 and a34["times"] == 4
+          and [a["clean"] for a in a34["attempts"]] == [False, True, True, True] and a34["attempts"][0]["wrong"] == 1
+          and a34["advice"] == {"kind": "faster", "from": 100, "to": 105} and a56 and a56["times"] == 2
+          and a56["attempts"][0]["missed"] == 1 and a56["last"]["tempo"] == 0.8 and a56["advice"] is None
+          and ("1", "8") in ps and sorted(r["map"], key=int) == [str(b) for b in range(1, 9)]
+          and r["map"]["3"]["times"] == 5 and r["map"]["1"]["times"] == 1
+          and any(n["kind"] == "faster" for n in r["next"]),
+          f"off {r['off_score']} attempts {r['attempts']} passages {[(k, p['times']) for k, p in ps.items()]} "
+          f"34 {a34 and a34['advice']}")
+    # noodling straight into a go (no pause): not mistakes in the bar before (NEGATIVE)
+    noodle = [{"t": 1000, "pitch": 66.0, "pcs": [6]}, {"t": 1300, "pitch": 70.0, "pcs": [10]}]
+    rn = P.session(prep, noodle + go(8, 15, 1600))
+    # only black keys against a white-key tune: never in the score (NEGATIVE)
+    black = [{"t": 1000 + k * 180, "pitch": float(p), "pcs": [p % 12]} for k, p in
+             enumerate([61, 63, 66, 68, 70, 73, 75, 78] * 40)]
+    rb = P.session(prep, black)
+    slow = P.session(prep, go(8, 15, 1000, scale=0.8) + go(8, 15, 10000, scale=0.8) + go(8, 15, 19000, scale=0.8))
+    sp = slow["passages"][0] if slow["passages"] else {}
+    check("practice", "noodling straight into a passage isn't counted as mistakes in the bar before it; notes that "
+          "aren't in the score are never an attempt; a passage played clean three times at 80% has nothing to fix, "
+          "its tempo is read as 80% and the advice is to go a little faster (NEGATIVE: slower isn't a mistake)",
+          rn["attempts"] == 1 and rn["passages"][0]["from_bar"] == "3" and rn["passages"][0]["last"]["clean"]
+          and rn["off_score"] == 2 and rb["attempts"] == 0 and rb["off_score"] == len(black)
+          and sp.get("clean_times") == 3 and sp.get("last", {}).get("tempo") == 0.8
+          and sp.get("advice") == {"kind": "faster", "from": 80, "to": 85}
+          and not any(c["last"] == "mistakes" for c in slow["map"].values()),
+          f"noodle {rn['attempts']} {rn['passages'][:1]}, black {rb['attempts']}, slow {sp.get('advice')}")
+    # a loop: they've said where they'll start, so a go with an early mistake still counts from the top
+    looped = go(0, 5, 1000, wrong=2) + go(0, 5, 6000) + go(0, 5, 11000)
+    rl, rf = P.session(prep, looped, loop=(0, 7)), P.session(prep, looped)
+    adv = lambda cleans: P.tempo_advice([{"clean": c, "tempo": 0.9} for c in cleans])
+    check("practice", "a loop: each go from its top is an attempt, even one with a mistake before four notes lined up "
+          "(without the loop, that go can't be placed); tempo advice: three clean -> faster, three messy -> slower, a "
+          "mix or fewer than three -> none (NEGATIVE)",
+          rl["attempts"] == 3 and rl["passages"][0]["times"] == 3 and rl["passages"][0]["attempts"][0]["wrong"] == 1
+          and rf["attempts"] == 2 and adv([True] * 3) == {"kind": "faster", "from": 90, "to": 95}
+          and adv([False] * 3) == {"kind": "slower", "from": 90, "to": 80}
+          and adv([True, False, True]) is None and adv([True, True]) is None,
+          f"loop {rl['attempts']} free {rf['attempts']}")
+    # since last time: bar 4 had mistakes then and is clean now; bar 3 was clean then and has them now; nothing
+    # claimed for bars not played both times (NEGATIVE)
+    then = P.session(prep, go(8, 15, 1000, wrong=13) + go(8, 15, 7000, wrong=13))
+    now = P.session(prep, go(8, 15, 1000, wrong=9) + go(8, 15, 7000, wrong=9), previous=[then])
+    take_then = P.judge(prep, go(0, 31, 1000, wrong=21))
+    after_take = P.session(prep, go(16, 23, 1000) + go(16, 23, 7000), previous=[take_then])
+    check("practice", "since last time: a bar that had mistakes then and ended clean now is better, one clean then "
+          "with mistakes now is worse; after a take with a wrong note in bar 6, a clean session on bars 5-6 makes bar 6 "
+          "better (a take and a session compare); bars not played both times aren't compared (NEGATIVE)",
+          now["since"]["better"] == ["4"] and now["since"]["worse"] == ["3"] and now["since"]["still"] == []
+          and after_take["since"]["better"] == ["6"] and after_take["since"]["still"] == []
+          and set(after_take["since"]["better"] + after_take["since"]["worse"]) <= {"5", "6"},
+          f"{now['since']} / {after_take['since']}")
 
 
 def practice_browser_check(base):
@@ -3234,6 +3358,56 @@ def practice_browser_check(base):
     except Exception as e:  # no Chrome on this machine
         print(f"  SKIP  listening in the browser: {str(e).splitlines()[0][:80]}")
         return
+    # working on passages: bars 1-2 looped (clicked on the score), three goes with breaks, the second with a wrong note
+    try:
+        sr = 48000
+        plan, at = [], 2.0
+        for wrong in (None, 2, None):
+            plan += [(at + i * 0.6, n + (1 if i == wrong else 0)) for i, n in enumerate((60, 62, 64, 65, 67, 69))]
+            at += 6 * 0.6 + 3.6
+        y = np.zeros(int((at + 2) * sr))
+        for s0, p in plan:
+            t = np.arange(int(0.57 * sr)) / sr
+            seg = sum(a * np.sin(2 * np.pi * 440 * 2 ** ((p - 69) / 12) * h * t) for h, a in
+                      ((1, 1), (2, .5), (3, .25), (4, .12))) * np.minimum(1, t / 0.005) * np.exp(-t * 2.2) * 0.25
+            y[int(s0 * sr):int(s0 * sr) + len(seg)] += seg
+        wav = tmpd / "session.wav"
+        sf_.write(str(wav), y.astype(np.float32), sr, subtype="PCM_16")
+        with sync_playwright() as pw:
+            br = pw.chromium.launch(channel="chrome", args=["--use-fake-ui-for-media-stream",
+                                                            "--use-fake-device-for-media-stream",
+                                                            f"--use-file-for-fake-audio-capture={wav}%noloop"])
+            pg = br.new_page(viewport={"width": 1100, "height": 1000})
+            errs = []
+            pg.on("pageerror", lambda e: errs.append(str(e)))
+            pg.goto(base + "/practice")
+            pg.evaluate("() => { const d = document.getElementById('intro'); if (d && d.open) d.close(); }")
+            pg.set_input_files("input[name=score]", str(score))
+            pg.click("button:has-text('Add and practise')")
+            pg.wait_for_url("**/practice/*")
+            pg.evaluate("() => { const d = document.getElementById('intro'); if (d && d.open) d.close(); }")
+            pg.click("#modeseg button[data-mode=session]")
+            for m in pg.query_selector_all(".sheet g.measure")[:2]:  # the blank inside a bar picks it too
+                bb = m.bounding_box()
+                pg.mouse.click(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+            looped = pg.evaluate("() => [document.getElementById('lfrom').value, document.getElementById('lto').value]")
+            pg.uncheck("#countin")
+            pg.click("#go")
+            pg.wait_for_timeout(int((at + 1) * 1000))
+            live = pg.inner_text("#live")
+            pg.click("#go")
+            pg.wait_for_selector("#report:not([hidden]) .kpis", timeout=30000)
+            out["session"] = {"loop": looped, "live": live, "errors": errs, "report": pg.inner_text("#report"),
+                              "map": pg.evaluate("() => document.querySelectorAll('.sheet rect.barmap').length")}
+            br.close()
+    except Exception as e:
+        out["session"] = {"failed": str(e).splitlines()[0][:120]}
+    ses = out.get("session", {})
+    check("practice", "working on passages in the browser: bars 1-2 looped by clicking the score, three goes played to "
+          "the microphone come back as one passage played three times with the wrong note's go not clean (NEGATIVE: "
+          "the others are), the bars shaded on the score; no errors on the page",
+          ses.get("loop") == ["1", "2"] and "Bars 1–2\t3\t" in ses.get("report", "") and "2 of 3" in ses.get("report", "")
+          and ses.get("map") == 2 and not ses.get("errors"), str(ses)[:400])
     pct = lambda r: int(r["pct"].rstrip("%")) if r["pct"].rstrip("%").isdigit() else 0
     check("practice", "listening in the browser: played to the microphone, the clean take is heard as mostly right "
           "(at least 8 of 9) and the take with a wrong note is caught: that note marked, or the take scored lower "
@@ -3521,6 +3695,45 @@ def community_web_checks(base, files):
           and "arpeggio" in hal_list and "microphone=(self)" in perm and export_ok,
           f"upload {up.status_code} {ppath[:20]}, report right {rep_.get('right')}, others {others}, empty {empty_take}, "
           f"midi {mup.headers.get('Location', '')[:20]}, perm {perm!r}")
+    # working on passages: a session comes back with its passages and is kept apart from the takes; a take's
+    # progress still compares with the last take, not with a session; no one else can send one (NEGATIVE)
+    go = lambda t0, wrong=None: [dict(p, t=t0 + p["t"] - 1000, pitch=(p["pitch"] + 1) if k == wrong and p["pitch"] else p["pitch"])
+                                 for k, p in enumerate(take_notes[:6])]
+    take_notes = [{"t": 1000 + e["t"], "pitch": float(e["pitches"][0]) if len(e["pitches"]) == 1 else None,
+                   "pcs": [p % 12 for p in e["pitches"]]} for e in ev]
+    sess = anon.post(base + ppath + "/sessions", json={"played": go(1000, 2) + go(8000) + go(15000),
+                                                       "loop": {"from": 0, "to": 7}, "scale": 1.0}, timeout=30) if ppage else None
+    srep = sess.json().get("report", {}) if sess is not None and sess.ok else {}
+    after = anon.post(base + ppath + "/takes", json={"played": take_notes, "scale": 1.0}, timeout=30).json().get("report", {}) if ppage else {}
+    spage = anon.get(base + ppath + "?mode=session", timeout=30).text if ppage else ""
+    sess_others = [hal.post(base + ppath + "/sessions", json={"played": go(1000)}, timeout=10).status_code,
+                   anon.post(base + ppath + "/sessions", json={"played": []}, timeout=10).status_code,
+                   anon.post(base + ppath + "/sessions", json={"played": go(1000), "loop": {"from": 5, "to": 99}},
+                             timeout=10).status_code]
+    check("community", "working on passages on the web: a looped session comes back as one passage played three "
+          "times (the first with a wrong note) with a map of the bars and what to practise next, and is listed under "
+          "Sessions; the next take's progress compares with the last take (NEGATIVE: not the session); someone "
+          "else's or an empty session is refused, a loop outside the score is ignored (NEGATIVE)",
+          srep.get("attempts") == 3 and len(srep.get("passages", [])) == 1
+          and srep["passages"][0]["times"] == 3 and srep["passages"][0]["attempts"][0]["wrong"] == 1
+          and set(srep.get("map", {})) == {"1", "2"} and srep.get("next") and srep.get("last_marks")
+          and "Sessions on passages" in spage and '"session"' in spage
+          and (after.get("progress") or {}).get("cleaner") == ["1"] and sess_others == [404, 400, 200],
+          f"session {srep.get('attempts')} {[(p['from_bar'], p['to_bar'], p['times']) for p in srep.get('passages', [])]}, "
+          f"progress {after.get('progress')}, others {sess_others}")
+    # Practice mode: the switch makes the home page your scores (the analyser moves to /analyse)
+    anon.post(base + "/view", data={"view": "practice", "next": "/"}, timeout=10)
+    phome = anon.get(base + "/", timeout=10).text
+    panalyse = anon.get(base + "/analyse", timeout=10).text
+    anon.post(base + "/view", data={"view": "pro", "next": "/"}, timeout=10)
+    prohome = anon.get(base + "/", timeout=10).text
+    check("community", "Practice mode: the home page is your scores, with where you left off and what that time said "
+          "to do next; the menu leads with Practice and the analyser is at /analyse; back in Pro the home page is the "
+          "analyser (NEGATIVE)",
+          "Pick up where you left off" in phome and "Practice scale" in phome
+          and 'value="practice" aria-pressed="true"' in phome and 'href="/analyse"' in phome
+          and 'name="tracks"' in panalyse and "Pick up where you left off" not in prohome and 'name="tracks"' in prohome,
+          f"practice home {'Pick up' in phome}, analyse form {'tracks' in panalyse}")
     hal_score = mup.headers.get("Location", "")
     hal.post(base + hal_score + "/delete", timeout=10)
     check("community", "deleting a score removes it and its takes; it can't be opened after (NEGATIVE)",
