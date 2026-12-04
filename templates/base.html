@@ -71,6 +71,10 @@
     .viewswitch button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
     .viewswitch button:hover:not([aria-pressed="true"]) { color: var(--ink); }
     @media (pointer: coarse) { .viewswitch button { min-height: 40px; } }
+    /* four modes and the menu on one line of a phone */
+    @media (max-width: 480px) { .viewswitch button { padding: 7px 8px; font-size: .8rem; }
+                                html.js .bar .menu-btn { padding: 0 12px; font-size: 0; }  /* the icon alone; it keeps its name */
+                                .bar-in { column-gap: 10px; } }
 
     main { max-width: 1080px; margin: 0 auto; padding: 40px 16px 88px; }
     footer { max-width: 1080px; margin: 0 auto; padding: 20px 16px 40px; border-top: 1px solid var(--line);
@@ -260,7 +264,7 @@
 <header class="bar"><div class="bar-in">
   <a class="brand" href="{{ url_for('index') }}" aria-label="Music Inspiration Analyzer, home"><span class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     <span class="name">Music Inspiration Analyzer</span></a>
-  <form class="viewswitch" method="post" action="{{ url_for('set_view') }}" aria-label="Pro analysis, Learn view or Practice">
+  <form class="viewswitch" method="post" action="{{ url_for('set_view') }}" aria-label="Pro analysis, Learn view, Practice or Community">
     <input type="hidden" name="next" value="{{ here_without_view }}">
     <button type="submit" name="view" value="pro" aria-pressed="{{ 'true' if view == 'pro' else 'false' }}"
             title="Every number, chart and file">Pro</button>
@@ -268,22 +272,27 @@
             title="The patterns in your music, explained, with examples">Learn</button>
     <button type="submit" name="view" value="practice" aria-pressed="{{ 'true' if view == 'practice' else 'false' }}"
             title="Practise a written song: the app listens, follows the score and says what to work on">Practice</button>
+    <button type="submit" name="view" value="community" aria-pressed="{{ 'true' if view == 'community' else 'false' }}"
+            title="Share your tracks, hear other people's and comment">Community</button>
   </form>
   {% macro navlink(endpoint, label, cls='', also='') %}<a href="{{ url_for(endpoint) }}"{% if request.endpoint in (endpoint, also) %} aria-current="page"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}>{{ label }}</a>{% endmacro %}
-  <button type="button" class="menu-btn" aria-expanded="false" aria-controls="sitenav"><i aria-hidden="true"></i>Menu</button>
+  <button type="button" class="menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="sitenav"><i aria-hidden="true"></i>Menu</button>
   <nav id="sitenav" aria-label="Site">
-    {% if view == 'practice' %}{# practice first: the home page is your scores, the analyser has its own address #}
+    {# Practice and Community are modes of their own: their home page is the scores / the posts, and the analyser
+       has its own address. Your style belongs to Pro. #}
+    {% if view == 'practice' %}
       {{ navlink('practice_page', 'Practice', also='index') }}
+      {{ navlink('analyse', 'Analyse') }}
+    {% elif view == 'community' %}
+      {{ navlink('community', 'Community', also='index') }}
       {{ navlink('analyse', 'Analyse') }}
     {% else %}
       {{ navlink('index', 'Analyse', also='analyse') }}
     {% endif %}
     {% if user %}{{ navlink('recordings_page', 'Recordings') }}{% else %}{{ navlink('recorder', 'Record') }}{% endif %}
-    {{ navlink('style_page', 'Your style') }}
+    {% if view == 'pro' %}{{ navlink('style_page', 'Your style') }}{% endif %}
     {{ navlink('find', 'Find music') }}
-    {% if view != 'practice' %}{{ navlink('practice_page', 'Practice') }}{% endif %}
     {{ navlink('theory', 'Theory') }}
-    {{ navlink('community', 'Community') }}
     {% if user %}
       {{ navlink('history', 'Library') }}
       {{ navlink('profile', user.username, 'me') }}

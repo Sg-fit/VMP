@@ -3551,6 +3551,26 @@ def community_web_checks(base, files):
           and "In short" in pro and 'data-term="' in pro and "Patterns in your track" in kept
           and "Patterns in your track" not in back and evil.headers.get("Location", "").endswith("/")
           and "evil" not in evil.headers.get("Location", ""))
+    # Community as a mode of its own, Your style as part of Pro
+    share_form = f'action="/jobs/{job}/post"'
+    fran.post(base + "/view", data={"view": "community", "next": "/"}, timeout=10)
+    c_home = fran.get(base + "/", timeout=10).text
+    c_job = fran.get(f"{base}/jobs/{job}", timeout=10).text
+    fran.post(base + "/view", data={"view": "learn", "next": "/"}, timeout=10)
+    l_home = fran.get(base + "/", timeout=10).text
+    fran.post(base + "/view", data={"view": "pro", "next": "/"}, timeout=10)
+    p_home = fran.get(base + "/", timeout=10).text
+    nav = lambda page: page.split('id="sitenav"', 1)[-1].split("</nav>", 1)[0]
+    check("community", "Community mode: the home page is the posts, the menu leads with Community and the analyser is "
+          "at /analyse, and an analysis opens with sharing it; in Pro and Learn the menu has no Community and an "
+          "analysis offers no sharing form (NEGATIVE); Your style is in Pro's menu and form, not Learn's or "
+          "Community's (NEGATIVE)",
+          "<h1>Community</h1>" in c_home and 'href="/community" aria-current="page"' in nav(c_home)
+          and 'href="/analyse"' in nav(c_home) and share_form in c_job and share_form not in back
+          and 'href="/community"' not in nav(p_home) and 'href="/community"' not in nav(l_home)
+          and 'href="/style"' in nav(p_home) and 'value="style"' in p_home
+          and 'href="/style"' not in nav(l_home) and 'value="style"' not in l_home and 'href="/style"' not in nav(c_home),
+          f"community home {'<h1>Community</h1>' in c_home}, share form {share_form in c_job}/{share_form in back}")
     import io
     import zipfile
     # The tag test, signed out: generated clips, answers in, a tag job out; clips can't be fetched by other names
@@ -3729,10 +3749,11 @@ def community_web_checks(base, files):
     prohome = anon.get(base + "/", timeout=10).text
     check("community", "Practice mode: the home page is your scores, with where you left off and what that time said "
           "to do next; the menu leads with Practice and the analyser is at /analyse; back in Pro the home page is the "
-          "analyser (NEGATIVE)",
+          "analyser and the menu has no Practice (it lives in its own mode) (NEGATIVE)",
           "Pick up where you left off" in phome and "Practice scale" in phome
           and 'value="practice" aria-pressed="true"' in phome and 'href="/analyse"' in phome
-          and 'name="tracks"' in panalyse and "Pick up where you left off" not in prohome and 'name="tracks"' in prohome,
+          and 'name="tracks"' in panalyse and "Pick up where you left off" not in prohome and 'name="tracks"' in prohome
+          and 'href="/practice"' not in prohome,
           f"practice home {'Pick up' in phome}, analyse form {'tracks' in panalyse}")
     hal_score = mup.headers.get("Location", "")
     hal.post(base + hal_score + "/delete", timeout=10)

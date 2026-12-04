@@ -217,8 +217,8 @@
 {% if post %}
 <p class="small iline">{{ icon('users', 18) }}<span><b>In the community:</b> anyone on the site can read it and
   comment. <a href="{{ url_for('community_post', post_id=post.id) }}">See the post and its comments →</a></span></p>
-{% else %}
-<details class="organise"><summary>{{ icon('users', 18) }}Share with the community</summary>
+{% elif view == 'community' %}{# sharing is what Community mode is for: open, and only there #}
+<details class="organise" open><summary>{{ icon('users', 18) }}Share with the community</summary>
   <form method="post" action="{{ url_for('job_post', job_id=job_id) }}">
     <p class="muted small" style="margin:0">Everyone on the site will be able to read this analysis (Pro and Learn)
       and comment on it. Your audio isn't shared unless you pick a recording below. Take it down any time.</p>

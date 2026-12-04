@@ -231,7 +231,7 @@
           class="{{ 'tags' if mode == 'tags' }}">
       <div class="modes" role="radiogroup" aria-label="What do you want to do?">
         <label><input type="radio" name="mode" value="musician" {{ 'checked' if mode == 'musician' }}><span>Analyse</span></label>
-        <label><input type="radio" name="mode" value="style" {{ 'checked' if mode == 'style' }}><span>Your style</span></label>
+        {% if view == 'pro' or mode == 'style' %}<label><input type="radio" name="mode" value="style" {{ 'checked' if mode == 'style' }}><span>Your style</span></label>{% endif %}
         <label><input type="radio" name="mode" value="tags" {{ 'checked' if mode == 'tags' }}><span>Find music</span></label>
       </div>
       <label class="drop" id="drop">

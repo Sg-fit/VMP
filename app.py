@@ -343,12 +343,13 @@ def inject_user():
             "here_without_view": here, "theory_index": lexicon.index()}
 
 
-VIEWS = ("pro", "learn", "practice")
+VIEWS = ("pro", "learn", "practice", "community")
 
 
 def _view():
-    """Professional analysis, the educational view, or practice first (the home page is your scores, an analysis
-    leads with what to practise from it): ?view= on a link wins (so a teacher can send a Learn link), else this
+    """Professional analysis (with Your style), the educational view, practice first (the home page is your scores,
+    an analysis leads with what to practise from it), or the community first (the home page is the posts, an
+    analysis leads with sharing it): ?view= on a link wins (so a teacher can send a Learn link), else this
     browser's choice from the switch at the top, else Pro."""
     v = request.args.get("view")
     return v if v in VIEWS else session.get("view") if session.get("view") in VIEWS else "pro"
@@ -356,7 +357,7 @@ def _view():
 
 @app.post("/view")
 def set_view():
-    """The Pro / Learn / Practice switch at the top of every page."""
+    """The Pro / Learn / Practice / Community switch at the top of every page."""
     v = request.form.get("view")
     if v in VIEWS:
         session["view"] = v
@@ -1238,8 +1239,9 @@ def form_page(error=None, code=200):
 
 @app.get("/")
 def index():
-    """The analyser; in Practice mode, your scores (the analyser is then at /analyse, in the menu)."""
-    return practice_page() if _view() == "practice" else form_page()
+    """The analyser; in Practice mode your scores, in Community mode the posts (the analyser is then at /analyse,
+    in the menu)."""
+    return {"practice": practice_page, "community": community}.get(_view(), form_page)()
 
 
 @app.get("/analyse")
@@ -2076,7 +2078,8 @@ def job(job_id):
     u, owner = current_user(), accounts.owner_of(job_id)
     # parts marked outside the report (the template's own): each has its key, so the panel can list it
     extra = " ".join(f'data-part="{k}"' for k, on in (
-        ("style", s.get("state") == "done" and s.get("mode") != "tags" and len(tracks_of(job_id)) >= 2),
+        ("style", s.get("state") == "done" and s.get("mode") != "tags" and len(tracks_of(job_id)) >= 2
+         and (_view() == "pro" or s.get("mode") == "style")),
         ("explore", bool(explore)),
         ("learn-facts", lessons is not None), ("learn-patterns", lessons is not None),
         ("learn-basics", lessons is not None)) if on)
@@ -2086,8 +2089,9 @@ def job(job_id):
         if u and owner == u["id"] else None
     used = accounts.interest(u["id"]) if u and u.get("memory_on") else {}
     style_view = None
-    # two or more of your own tracks: read together first (what's there in all of them, what none has), then each
-    if s.get("state") == "done" and s.get("mode") != "tags" and len(tracks_of(job_id)) >= 2:
+    # two or more of your own tracks: read together first (what's there in all of them, what none has), then each.
+    # Your style belongs to the Pro view (an upload made to read your style shows it in any view: it's what it's for)
+    if s.get("state") == "done" and s.get("mode") != "tags" and len(tracks_of(job_id)) >= 2             and (_view() == "pro" or s.get("mode") == "style"):
         style_view = style.profile([{"r": r, "name": Path(r["file"]).stem[:60], "session": job_id,
                                      "when": s.get("created") or 0, "title": ""} for _, r in tracks_of(job_id)])
     return render_template("job.html", job_id=job_id, s=s, report_html=report_html, midi_files=midi_files,
