@@ -1,0 +1,12 @@
+# The composer: compose/, the LMM music model. Install after requirements.txt.
+# CPU-only torch keeps it small (the model is ~25M parameters and runs fine on CPU):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements-compose.txt
+torch>=2.1
+pyyaml>=6.0
+miditok>=3.0
+symusic>=0.5
+tokenizers<1               # miditok 3.1 imports tokenizers.trainers, which tokenizers 1.0 removed
+itsdangerous>=2.1          # signs the composer's session cookie
+httpx>=0.27                # Hugging Face sign-in (optional)
+huggingface_hub>=0.23      # downloads the model at build or boot

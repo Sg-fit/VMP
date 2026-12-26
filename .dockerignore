@@ -14,3 +14,10 @@ midi
 *.ogg
 *.flac
 *.aac
+# The composer's local training output, corpora and databases (the image downloads its own model)
+compose/out
+compose/data/raw*
+compose/data/processed*
+compose/data/style_uploads
+compose/notebooks
+*.db
