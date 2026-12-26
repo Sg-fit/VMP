@@ -10,6 +10,12 @@ onnxruntime>=1.17  # runs the style and instrument models (tagger.py)
 flask>=3
 markdown>=3.5
 gunicorn>=22; platform_system != "Windows"
+# One server for the analyzer and the composer (asgi.py): the Flask app is served through a2wsgi
+fastapi>=0.110
+uvicorn[standard]>=0.27
+a2wsgi>=1.10
+python-multipart>=0.0.9
+# The composer (compose/, the LMM model) has its own list: requirements-compose.txt
 
 # Optional AI brainstorm. NVIDIA and OpenAI both use the `openai` package; Anthropic uses `anthropic`.
 openai>=1.40

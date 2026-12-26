@@ -5,6 +5,7 @@ pyyaml>=6.0
 
 # Music
 miditok>=3.0
+tokenizers<1               # miditok 3.1 imports tokenizers.trainers, removed in tokenizers 1.0
 symusic>=0.5
 
 # API + web app

@@ -643,7 +643,7 @@ def ai_checks(res):
 
 # ---------------------------------------------------------------- unit checks (logic that has bitten us)
 
-def missing_from_image(dockerfile_text, folder, entry=("app", "job_runner", "selftest")):
+def missing_from_image(dockerfile_text, folder, entry=("asgi", "app", "job_runner", "selftest")):
     """The app's own modules (everything app.py, the worker and the self-test import, followed through) that the
     Dockerfile's COPY lines leave out: the image would start without them and fail on its first import."""
     import ast

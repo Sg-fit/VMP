@@ -22,6 +22,12 @@ def load_checkpoint(
     state = torch.load(ckpt_path, map_location=device, weights_only=False)
 
     tok_dir = Path(tokenizer_dir or state["tokenizer_dir"])
+    # Training stores the tokenizer path relative to wherever it ran (the LMM folder). A server started from
+    # somewhere else, such as the combined VMP app at the repo root, would look in the wrong place, so a
+    # relative path that doesn't exist from here is also tried from this project's folder.
+    project = Path(__file__).resolve().parents[1]
+    if not tok_dir.is_absolute() and not tok_dir.exists() and (project / tok_dir).exists():
+        tok_dir = project / tok_dir
     tok = LMMTokenizer.load(tok_dir)
 
     cfg = ModelConfig(**state["model_cfg"])

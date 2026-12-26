@@ -81,6 +81,9 @@ app = FastAPI(title="Large Music Model")
 # restart silently logs everyone out.
 app.add_middleware(
     SessionMiddleware,
+    # Inside the combined app the analyzer's Flask cookie is also called "session"; asgi.py sets this so the
+    # two never overwrite each other.
+    session_cookie=os.environ.get("LMM_SESSION_COOKIE", "session"),
     secret_key=os.environ.get("LMM_SECRET", secrets.token_urlsafe(32)),
     same_site="lax",           # must not be "strict", or the OAuth redirect
                                # back from huggingface.co arrives cookie-less

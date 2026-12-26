@@ -11,6 +11,11 @@ hf_oauth: true
 
 # Large Music Model (LMM)
 
+> **Part of VMP now.** This folder is the composer half of the combined app: from the repo root,
+> `uvicorn asgi:app` serves it at `/compose/`, next to the analyzer at `/`, and every piece it writes can be sent
+> to the analyzer with *Analyze this*. See the [main README](../README.md#compose-then-analyze). Run from this
+> folder, everything below still works on its own.
+
 A small symbolic-music Transformer that does three things with one set of weights:
 
 | | |

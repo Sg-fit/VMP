@@ -445,7 +445,10 @@
         <div class="actions">
           <button class="mini primary" id="toEditor" style="display:none">Open in editor</button>
           <a id="download" class="mini" style="display:none;text-decoration:none" download="lmm.mid">Download MIDI</a>
+          <button class="mini" id="analyze" style="display:none"
+                  title="Hear it through the analyzer: key, chords, structure, ideas">Analyze this</button>
         </div>
+        <div class="status" id="analyzeStatus" role="status"></div>
       </div>
     </div>
   </div>
@@ -481,6 +484,7 @@
         <button class="mini primary" id="regen" disabled>Regenerate selected bars</button>
         <button class="mini" id="editPlay">Load into player</button>
         <a id="editDownload" class="mini" style="text-decoration:none" download="edited.mid">Download</a>
+        <button class="mini" id="editAnalyze" style="display:none">Analyze this</button>
       </div>
       <div class="status" id="editStatus"></div>
       <midi-player id="editPlayer" sound-font style="display:none"></midi-player>
@@ -551,6 +555,6 @@
 
 </div>
 
-<script type="module" src="/js/app.js"></script>
+<script type="module" src="js/app.js"></script>
 </body>
 </html>

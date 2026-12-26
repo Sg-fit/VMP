@@ -148,10 +148,10 @@ async def callback(request: Request, code: str = "", state: str = ""):
               f"for {user['name']}")
 
     request.session["user"] = user
-    return RedirectResponse("/")
+    return RedirectResponse(str(request.base_url))  # this app's home, also when mounted under a prefix
 
 
 @router.get("/logout")
 def logout(request: Request):
     request.session.clear()
-    return RedirectResponse("/")
+    return RedirectResponse(str(request.base_url))  # this app's home, also when mounted under a prefix

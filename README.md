@@ -2,6 +2,30 @@
 
 Analyzes instrumental tracks (no vocals needed) and turns the analysis into brainstorming material for musicians.
 
+## Compose, then analyze
+
+This repo is now one app with two halves on one server:
+
+| Path | What it is | Code |
+|---|---|---|
+| `/` | **The analyzer**: upload a track, get the report described below | `app.py`, `musicanalyze.py`, … (Flask) |
+| `/compose/` | **The composer**: the Large Music Model (LMM) writes, continues and arranges MIDI, steered by tags, with a piano-roll editor | `compose/` (FastAPI, PyTorch), see [`compose/README.md`](compose/README.md) |
+
+**Analyze this.** Every piece the composer writes, and every edit in its piano roll, has an *Analyze this* button.
+The server renders the MIDI to audio (`midi_render.py`, a small built-in synthesizer: no SoundFont, no extra
+install), then posts that audio to the analyzer's normal upload form with the instruments the piece uses. You get the
+same report as for a recording: key, chords, structure, drums, ideas, sheet music. The audio is private and
+deleted after analysis like any upload.
+
+```
+compose/  --MIDI-->  /bridge/render (midi_render.py)  --WAV + instruments-->  /analyze  -->  the report
+```
+
+`asgi.py` joins the two: the Flask analyzer at `/`, the FastAPI composer at `/compose/`, and the renderer at
+`POST /bridge/render` (form field `midi`; returns `audio/wav` and an `X-Render-Info` header listing the instruments).
+Each half keeps its own sign-in cookie. Without PyTorch installed the analyzer still runs and `/compose/` says why.
+LMM's full commit history is kept in this repo's history (it was merged in under `compose/`).
+
 | Section | What you get |
 |---|---|
 | **Harmony** | Key and [Camelot](https://mixedinkey.com/camelot-wheel/) code, key timeline, time spent in each key, **mode** (Dorian, harmonic minor, Mixolydian…) with its signature "colour note", the notes used most, the chords used most, harmonic rhythm, **repeating chord loops** with Roman numerals (for example `Bm – Em – F#` = i – iv – V), and the full chord timeline |
@@ -133,10 +157,14 @@ then search with those words to reach artists the big sites' recommendations rar
 
 ```bash
 pip install -r requirements.txt
-python app.py
+# the composer (optional): CPU torch, then its packages
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements-compose.txt
+python compose/scripts/run_demo.py     # optional: trains a tiny demo model (~1 min) so /compose/ has something to run
+uvicorn asgi:app --port 8000
 ```
 
-Open http://localhost:8000, drop in your tracks, and you'll get the report on the page, plus a `.zip` with the report, JSON data and MIDI files.
+Open http://localhost:8000, drop in your tracks, and you'll get the report on the page, plus a `.zip` with the report, JSON data and MIDI files. The composer is at http://localhost:8000/compose/. `python app.py` still runs the analyzer on its own.
 
 ## Deploy on your server
 
@@ -151,13 +179,17 @@ docker compose up -d --build
 
 The app listens on **127.0.0.1:8090** (only reachable from the server itself; change `HOST_PORT` if 8090 is taken). Put your reverse proxy or Cloudflare Tunnel in front of it, see below. Job data lives in the `music-data` volume and is deleted automatically after `JOB_TTL_HOURS`.
 
+The image includes the composer and downloads its model (named in `compose/MODEL_REPO`) at build time. Set
+`WITH_COMPOSER=0` in `.env` to leave both out. The model and PyTorch need a few hundred MB more memory than the
+analyzer alone, so raise `MEM_LIMIT` if the server has room.
+
 ### Option B: plain Python (Linux)
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 export NVIDIA_API_KEY=nvapi-...
-gunicorn --workers 1 --threads 4 --timeout 120 --bind 127.0.0.1:8090 app:app
+uvicorn asgi:app --workers 1 --host 127.0.0.1 --port 8090
 ```
 
 Use **one** worker. Analysis runs in a background thread inside that process, so extra workers wouldn't see each other's jobs. To keep it running, wrap the command in a systemd service.
@@ -234,6 +266,7 @@ It pulls the latest code, rebuilds, waits until the app is healthy, then runs a 
 ### Before shipping changes (developers)
 
 ```bash
+pytest tests/                                  # the composer + analyzer bridge and the combined server
 python selftest.py --full                      # adds logic checks and a complete web-app run with a simulated AI
 python selftest.py --facts my_facts.json       # plus facts you've confirmed about your own recordings
 ```

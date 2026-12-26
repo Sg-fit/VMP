@@ -4,7 +4,9 @@ import { parseMidi, midiBlob, cloneMidi, recomputeExtent } from "./midi.js";
 import { PianoRollEditor, TRACK_COLORS } from "./editor.js";
 
 const $ = id => document.getElementById(id);
-const API = "";
+// The page can be served at / (LMM on its own) or under /compose/ (inside the combined VMP app), so every
+// URL is built from where this script was loaded: /compose/js/app.js -> "/compose".
+const API = new URL(".", import.meta.url).pathname.replace(/\/js\/$/, "");
 
 let mode = "new";
 let selectedTags = {};
@@ -45,12 +47,12 @@ async function loadUser() {
     const el = $("user");
     if (u.anonymous) {
       el.innerHTML = u.oauth_available
-        ? `<span>Not signed in</span><a class="mini" style="text-decoration:none;padding:5px 10px" href="/auth/login">Sign in with Hugging Face</a>`
+        ? `<span>Not signed in</span><a class="mini" style="text-decoration:none;padding:5px 10px" href="${API}/auth/login">Sign in with Hugging Face</a>`
         : `<span title="Sign-in is not configured on this server">Anonymous session</span>`;
     } else {
       el.innerHTML =
         (u.avatar ? `<img src="${u.avatar}" alt="">` : "") +
-        `<span>${u.name}</span><a href="/auth/logout">Sign out</a>`;
+        `<span>${u.name}</span><a href="${API}/auth/logout">Sign out</a>`;
     }
   } catch { /* server down; the rest of the page will say so */ }
 }
@@ -268,6 +270,7 @@ async function generate() {
     dl.download = (mode === "add-track" ? `with_${family}` : mode) + ".mid";
     dl.style.display = "inline-block";
     $("toEditor").style.display = "inline-block";
+    if (ANALYZER !== null) $("analyze").style.display = "inline-block";
 
     setBusy(false);
     $("status").className = "status ok";
@@ -322,6 +325,37 @@ function loadIntoEditor(midi) {
   refreshEditDownload();
   showView("editor");
 }
+
+// ---- Analyze this: send a piece to the analyzer (only inside the combined VMP app) ----
+// The analyzer listens to audio, so the server first renders the MIDI to a WAV (/bridge/render), then the WAV
+// goes to the analyzer's normal upload form with the instruments the piece uses. The report opens as usual.
+const ANALYZER = API.endsWith("/compose") ? API.slice(0, -"/compose".length) : null;
+if (ANALYZER !== null) $("editAnalyze").style.display = "inline-block";
+
+async function analyzeMidi(blob, name, statusEl) {
+  const say = (msg, cls = "") => { statusEl.className = "status " + cls; statusEl.textContent = msg; };
+  try {
+    say("Turning the MIDI into audio…");
+    const fd = new FormData();
+    fd.append("midi", blob, name + ".mid");
+    const r = await fetch(ANALYZER + "/bridge/render", { method: "POST", body: fd });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `render failed (${r.status})`);
+    const info = JSON.parse(r.headers.get("X-Render-Info") || "{}");
+    const up = new FormData();
+    up.append("tracks", new File([await r.blob()], name + ".wav", { type: "audio/wav" }));
+    for (const inst of info.instruments || []) up.append("instruments", inst);
+    say("Starting the analysis…");
+    const a = await fetch(ANALYZER + "/analyze", { method: "POST", body: up });
+    if (a.redirected) { window.location.href = a.url; return; }
+    throw new Error(`the analyzer said no (${a.status})`);
+  } catch (e) {
+    say("Couldn't analyze it: " + e.message, "err");
+  }
+}
+
+$("analyze").onclick = () => lastBlob && analyzeMidi(lastBlob, $("download").download.replace(/\.mid$/, ""),
+                                                     $("analyzeStatus"));
+$("editAnalyze").onclick = () => analyzeMidi(midiBlob(editor.midi), "edited", $("editStatus"));
 
 $("toEditor").onclick = async () => {
   if (!lastBlob) return;
@@ -451,19 +485,19 @@ async function loadHistory() {
             tags ? " · " + tags : ""}</div>
         </div>
         <button class="mini" data-act="edit">Open in editor</button>
-        <a class="mini" style="text-decoration:none" href="/history/${it.id}/midi"
+        <a class="mini" style="text-decoration:none" href="${API}/history/${it.id}/midi"
            download="${(it.title || it.id)}.mid">Download</a>
         <button class="mini" data-act="rename">Rename</button>
         <button class="mini danger" data-act="del">Delete</button>`;
 
       row.querySelector('[data-act="edit"]').onclick = async () => {
-        const buf = await (await fetch(`/history/${it.id}/midi`)).arrayBuffer();
+        const buf = await (await fetch(`${API}/history/${it.id}/midi`)).arrayBuffer();
         loadIntoEditor(parseMidi(buf));
       };
       row.querySelector('[data-act="rename"]').onclick = async () => {
         const title = prompt("Name this generation:", it.title || "");
         if (title === null) return;
-        await fetch(`/history/${it.id}/rename`, {
+        await fetch(`${API}/history/${it.id}/rename`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ title }),
@@ -471,7 +505,7 @@ async function loadHistory() {
         loadHistory();
       };
       row.querySelector('[data-act="del"]').onclick = async () => {
-        await fetch(`/history/${it.id}`, { method: "DELETE" });
+        await fetch(`${API}/history/${it.id}`, { method: "DELETE" });
         loadHistory();
       };
       list.appendChild(row);
@@ -539,11 +573,11 @@ function styleRow(st) {
       <div class="sub">${detail}</div>
     </div>
     ${st.status === "ready"
-      ? `<a class="mini" style="text-decoration:none" href="/styles/${st.slug}/export"
+      ? `<a class="mini" style="text-decoration:none" href="${API}/styles/${st.slug}/export"
             download="${st.slug}.npy">Export</a>` : ""}
     <button class="mini danger" data-act="del">Delete</button>`;
   row.querySelector('[data-act="del"]').onclick = async () => {
-    await fetch(`/styles/${st.id}`, { method: "DELETE" });
+    await fetch(`${API}/styles/${st.id}`, { method: "DELETE" });
     loadStyles(); loadTags();
   };
   return row;
